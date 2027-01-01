@@ -86,7 +86,7 @@ void cstore_derive(const std::wstring& root,const Pointer& pointer,tcard_crypto:
     Bytes sealed;cstore_require(tcard_asset::read(cstore_directory(root,pointer),L"seed.bin",sealed,65536),"Protected old/candidate seed unavailable");
     auto entropy=tcard_asset::encode(L"TCard.CipherSeed.v2:"+pointer.generation);
     DATA_BLOB input{static_cast<DWORD>(sealed.size()),sealed.data()},domain{static_cast<DWORD>(entropy.size()),entropy.data()},output{};
-    cstore_require(CryptUnprotectData(&input,nullptr,&domain,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)!=FALSE,"Protected seed authentication failed");
+    cstore_require(tcard_master::UnprotectData(&input,nullptr,&domain,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)!=FALSE,"Protected seed authentication failed");
     struct Free{DATA_BLOB& blob;~Free(){SecureZeroMemory(blob.pbData,blob.cbData);LocalFree(blob.pbData);}} free{output};
     cstore_require(output.cbData==28,"Invalid protected seed length");Secret secret;std::copy_n(output.pbData,28,secret.seed.begin());
     cstore_require(tcard_crypto::Derive(secret.seed,keys),"Stored key derivation failed");
@@ -95,7 +95,7 @@ void cstore_seed(const std::wstring& root,const Pointer& pointer,const tcard_cry
 {
     auto entropy=tcard_asset::encode(L"TCard.CipherSeed.v2:"+pointer.generation);
     Secret secret;secret.seed=seed;DATA_BLOB input{28,secret.seed.data()},domain{static_cast<DWORD>(entropy.size()),entropy.data()},output{};
-    cstore_require(CryptProtectData(&input,L"TCard encrypted generation",&domain,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)!=FALSE,"Candidate seed protection failed");
+    cstore_require(tcard_master::ProtectData(&input,L"TCard encrypted generation",&domain,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)!=FALSE,"Candidate seed protection failed");
     struct Free{DATA_BLOB& blob;~Free(){SecureZeroMemory(blob.pbData,blob.cbData);LocalFree(blob.pbData);}} free{output};
     cstore_require(tcard_asset::publish(cstore_directory(root,pointer),L"seed.bin",Bytes(output.pbData,output.pbData+output.cbData),true),"Candidate seed publication failed");
     tcard_crypto::Keys verified;cstore_derive(root,pointer,verified);cstore_require(verified.publicKey==expected.publicKey&&verified.dataKey==expected.dataKey,"Candidate seed verification failed");

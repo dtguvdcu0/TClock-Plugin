@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "card_storage.h"
+#include "card_master.h"
 #include "card_key_activation.h"
 #include "card_native_root.h"
 #include "card_native_commit.h"
@@ -135,8 +136,8 @@ bool store_access_key(const std::wstring& root,State& state,bool writing)
     }else if(!store_read_raw(root+L"\\"+keyName,bytes))return false;
     if(!writing)for(const auto& entry:cache)if(entry.root==root&&entry.protectedBytes==bytes)return decode(entry.plain.data(),entry.plain.size());
     DATA_BLOB input{static_cast<DWORD>(bytes.size()),bytes.data()},output{};
-    const bool okay=(writing?CryptProtectData(&input,L"TCard native storage",&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output):
-        CryptUnprotectData(&input,nullptr,&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output))!=FALSE;
+    const bool okay=(writing?tcard_master::ProtectData(&input,L"TCard native storage",&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output):
+        tcard_master::UnprotectData(&input,nullptr,&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output))!=FALSE;
     if(!okay)return false;
     struct Blob{DATA_BLOB data;~Blob(){SecureZeroMemory(data.pbData,data.cbData);LocalFree(data.pbData);}} scope{output};
     if(writing){if(!store_write_raw(root+L"\\"+keyName,Bytes(output.pbData,output.pbData+output.cbData)))return false;}
@@ -304,6 +305,99 @@ bool Resume(const std::wstring& path,std::string& error)
         if(!store_access_key(root,state,false)){error="Required storage key is missing";return false;}
         return Enable(root,state.keys,error);
     }catch(...){error="Cannot resume encrypted storage";return false;}
+}
+bool Orphaned(const std::wstring& path)
+{
+    try{const auto root=store_find_root(path);if(root.empty())return false;State state;Bytes raw;
+        return !store_exists(root+L"\\"+activationName)&&!store_exists(root+L"\\"+transitionName)&&!store_exists(root+L"\\"+pendingName)&&
+            store_exists(root+L"\\"+requiredName)&&store_read_raw(root+L"\\"+keyName,raw)&&!raw.empty()&&!store_access_key(root,state,false);
+    }catch(...){return false;}
+}
+// Unencrypted files inside an active root are foreign (copied in); keep them beside the root, never delete them.
+static void store_set_aside(const std::wstring& root,const std::vector<std::wstring>& strays)
+{
+    const auto vault=root+L"-recovery";
+    if(!strays.empty()&&!CreateDirectoryW(tcard_native::Extended(vault).c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)throw std::runtime_error("Cannot set aside unencrypted file");
+    for(const auto& file:strays){
+        const auto target=vault+L"\\unencrypted\\"+file.substr(root.size()+1);
+        for(auto slash=target.find(L'\\',vault.size()+1);slash!=std::wstring::npos;slash=target.find(L'\\',slash+1))
+            if(!CreateDirectoryW(tcard_native::Extended(target.substr(0,slash)).c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)throw std::runtime_error("Cannot set aside unencrypted file");
+        if(!MoveFileExW(tcard_native::Extended(file).c_str(),tcard_native::Extended(target).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot set aside unencrypted file");
+        // Remove only folders the move left empty; RemoveDirectoryW refuses anything else.
+        for(auto parent=file.substr(0,file.find_last_of(L'\\'));parent.size()>root.size()&&RemoveDirectoryW(tcard_native::Extended(parent).c_str());)parent.resize(parent.find_last_of(L'\\'));
+    }
+}
+bool Settle(const std::wstring& path,unsigned& moved,std::string& error)
+{
+    moved=0;error.clear();try{
+        const auto root=store_resolve(path);
+        std::lock_guard nativeGuard(tcard_sync::sync_mutex);tcard_sync::SyncLock nativeLock(root);
+        if(!nativeLock)throw std::runtime_error("Native writer lock unavailable");Lock lock(root);State state;
+        if(store_find_root(root)!=root||store_exists(root+L"\\"+activationName)||store_exists(root+L"\\"+transitionName)||store_exists(root+L"\\"+pendingName)||
+            !store_exists(root+L"\\"+requiredName)||!store_access_key(root,state,false))throw std::runtime_error("Not an active encrypted root");
+        std::vector<std::wstring> files,strays;store_collect(root,root,files);
+        for(const auto& file:files){
+            tcard_asset::File handle(CreateFileW(tcard_native::Extended(file).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr));
+            char mark[4]{};DWORD count=0;if(!handle||!ReadFile(handle.value,mark,4,&count,nullptr))throw std::runtime_error("Unreadable stored file");
+            if(count!=4||memcmp(mark,"TCE2",4)!=0)strays.push_back(file);
+        }
+        store_set_aside(root,strays);moved=static_cast<unsigned>(strays.size());return true;
+    }catch(const std::exception& failure){error=failure.what();return false;}catch(...){error="Cannot set aside unencrypted files";return false;}
+}
+bool Rebind(const std::wstring& path,const tcard_crypto::Keys& keys,bool commit,std::string& error)
+{
+    error.clear();try{
+        const auto root=store_resolve(path);
+        std::lock_guard nativeGuard(tcard_sync::sync_mutex);tcard_sync::SyncLock nativeLock(root);
+        if(!nativeLock)throw std::runtime_error("Native writer lock unavailable");Lock lock(root);
+        if(store_find_root(root)!=root)throw std::runtime_error("Encrypted root not found");
+        if(store_exists(root+L"\\"+activationName)||store_exists(root+L"\\"+transitionName)||store_exists(root+L"\\"+pendingName))
+            throw std::runtime_error("Interrupted storage transition requires its own recovery");
+        if(!store_exists(root+L"\\"+requiredName)||!store_exists(root+L"\\"+keyName))throw std::runtime_error("Not a completed encrypted root");
+        {State current;
+        if(store_access_key(root,current,false)){
+            if(current.keys.publicKey==keys.publicKey&&current.keys.dataKey==keys.dataKey)return true;
+            throw std::runtime_error("Storage key differs from the recovery words");
+        }}
+        Bytes previous;if(!store_read_raw(root+L"\\"+keyName,previous)||previous.empty())throw std::runtime_error("Key control unreadable");
+        if(keys.publicKey[0]!=4)throw std::runtime_error("Invalid recovery identity");
+        State state;state.keys.publicKey=keys.publicKey;state.keys.dataKey=keys.dataKey;
+        // The envelope header carries the public identity and generation in clear; the data key comes only from the words.
+        // A file without the envelope mark was copied in from an unencrypted folder. An active root cannot contain it,
+        // so it is moved beside the root on commit instead of being adopted into the synchronized store.
+        std::vector<std::wstring> files,strays;store_collect(root,root,files);bool first=true;
+        for(const auto& file:files){
+            Bytes raw,plain;Wipe wipe{plain};
+            if(!store_read_raw(file,raw))throw std::runtime_error("Unreadable stored file");
+            if(!store_is_envelope(raw)){strays.push_back(file);continue;}
+            if(raw.size()<tcard_crypto::envelopeOverhead||
+                !std::equal(keys.publicKey.begin(),keys.publicKey.end(),raw.begin()+4))throw std::runtime_error("Stored identity differs from the recovery words");
+            if(first){std::copy_n(raw.begin()+69,16,state.generation.begin());first=false;}
+            else if(!std::equal(state.generation.begin(),state.generation.end(),raw.begin()+69))throw std::runtime_error("Mixed storage generations require coordinated recovery");
+            if(!store_open(state,raw,plain))throw std::runtime_error("Recovery words do not open stored content");
+        }
+        if(first&&!files.empty())throw std::runtime_error("No encrypted content proves the recovery words");
+        if(first&&BCryptGenRandom(nullptr,state.generation.data(),16,BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)throw std::runtime_error("Cannot initialize native storage key");
+        if(!commit)return true;
+        // Keep the unopenable control beside the root; a file inside the root would be treated as content.
+        const auto vault=root+L"-recovery";const auto name=L"vault-key-"+tcard_asset::hash(previous).substr(0,16)+L".bin";
+        if(!CreateDirectoryW(tcard_native::Extended(vault).c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)throw std::runtime_error("Cannot retain previous key control");
+        {
+            Bytes kept;
+            if(!store_read_raw(vault+L"\\"+name,kept)||kept!=previous){
+                tcard_asset::File file(CreateFileW(tcard_native::Extended(vault+L"\\"+name).c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));DWORD count=0;
+                if(!file||!WriteFile(file.value,previous.data(),static_cast<DWORD>(previous.size()),&count,nullptr)||count!=previous.size()||!FlushFileBuffers(file.value))
+                    throw std::runtime_error("Cannot retain previous key control");
+            }
+            if(!store_read_raw(vault+L"\\"+name,kept)||kept!=previous)throw std::runtime_error("Retained key control differs");
+        }
+        store_set_aside(root,strays);
+        State verified;
+        if(!store_access_key(root,state,true)||!store_access_key(root,verified,false)||verified.keys.publicKey!=keys.publicKey||verified.keys.dataKey!=keys.dataKey||verified.generation!=state.generation){
+            store_write_raw(root+L"\\"+keyName,previous);throw std::runtime_error("Cannot protect native storage key");
+        }
+        return true;
+    }catch(const std::exception& failure){error=failure.what();return false;}catch(...){error="Storage key recovery failed";return false;}
 }
 bool LoadKey(const std::wstring& path,tcard_crypto::Keys& keys)
 {

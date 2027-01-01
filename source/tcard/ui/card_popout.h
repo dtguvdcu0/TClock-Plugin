@@ -20,8 +20,8 @@ static void card_mark_dirty(TCARD_WUI_HOST host)
 static void card_refresh_style(TCARD_WUI_HOST host)
 {
  if(!host->editing||host->loadingDraft)return;
- double size=0;if(!tcard_fonts::read_size(host->fontSizeEditor,size))return;
- const auto family=tcard_fonts::resolved_family(host->fontFamilyEditor);
+ double size=0;if(!tcard_fonts::read_size(host->fontSizeEditor,size,host->markdown))return;
+ const auto family=tcard_fonts::resolved_family(host->fontFamilyEditor,host->markdown);
  if(!host->markdown)tcard_rich_edit::configure(host->sourceEditor,true,size,family.empty()?L"Segoe UI":family,host->editColor,host->state.textColor,true);
  SendMessageW(host->sourceEditor,EM_SETBKGNDCOLOR,0,host->editColor);
  host->state.backColor=host->editColor;
@@ -35,7 +35,7 @@ static bool card_save_draft(TCARD_WUI_HOST host,bool checkpoint)
  if(!host->draftReady)return false;
  if(tcard_edit::composing(host->sourceEditor)||tcard_edit::composing(host->titleEditor)||!IsWindowEnabled(host->window)||!IsWindowEnabled(host->sourceEditor))return false;
  double size=0;
- if(!tcard_fonts::read_size(host->fontSizeEditor,size)){
+ if(!tcard_fonts::read_size(host->fontSizeEditor,size,host->markdown)){
   SetWindowTextW(GetDlgItem(host->window,kToolStatus),tcard_text(L"status.invalid_size",L"Check size"));
   SetWindowTextW(GetDlgItem(host->window,5024),tcard_text(L"message.font_size",L"Enter a font size from 8 to 48."));return false;
  }
@@ -52,7 +52,7 @@ static bool card_save_draft(TCARD_WUI_HOST host,bool checkpoint)
  host->fontSize=static_cast<float>(size);
  host->inheritFontFamily=tcard_fonts::inherited(host->fontFamilyEditor);
  host->inheritFontSize=tcard_fonts::inherited(host->fontSizeEditor);
- host->fontFamilyText=tcard_fonts::resolved_family(host->fontFamilyEditor);
+ host->fontFamilyText=tcard_fonts::resolved_family(host->fontFamilyEditor,host->markdown);
  if(host->fontFamilyText.empty())host->fontFamilyText=L"Segoe UI";
  host->state.backColor=host->editColor;host->checkpointRequested=checkpoint;
  sync_legacy_state(host);
@@ -89,6 +89,8 @@ static void card_layout_tools(TCARD_WUI_HOST host,int width,int height)
  HWND status=GetDlgItem(host->window,kToolStatus);
  if(visible)for(int n=0;n<count;++n){
   int i=ids[n],w=tcard_tools::width(GetDlgItem(host->window,kToolFirst+i),i);
+  // While editing, the Edit/Preview switch is drawn as a framed button with some room around it.
+  if(i==11&&host->editing){w+=card_px(host,12);card_move_control(GetDlgItem(host->window,kToolFirst+i),x,top+card_px(host,2),w,card_px(host,26));x+=w+card_px(host,6);continue;}
   card_move_control(GetDlgItem(host->window,kToolFirst+i),x,top,w,card_px(host,30));x+=w;
  }
  const bool showStatus=visible&&width-x>=card_px(host,56);
@@ -145,6 +147,11 @@ static LRESULT CALLBACK card_read_proc(HWND control,UINT message,WPARAM w,LPARAM
  if(message==WM_NCDESTROY){RemoveWindowSubclass(control,card_read_proc,0x54435250);return DefSubclassProc(control,message,w,l);}
  if(message==WM_LBUTTONDOWN&&!host->editing){
   POINT imagePoint{static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))};if(tcard_image_ui::open(control,&imagePoint))return 0;
+  // A click on a ballot box switches it (the Markdown view does that on button-up) instead of starting an edit.
+  if(const auto* shown=tcard_md::view(control);shown&&shown->valid&&shown->enabled){
+   const LONG at=tcard_md::box_at(control,*shown,imagePoint);
+   if(at>=0&&tcard_md::box_source(control,*shown,at)>=0)return DefSubclassProc(control,message,w,l);
+  }
   const HWND mainEditor=host->editorOwner?GetDlgItem(host->editorOwner,1006):nullptr;
   if(mainEditor&&IsWindowVisible(mainEditor)){MessageBeep(MB_ICONINFORMATION);return 0;}
   begin_edit(host);

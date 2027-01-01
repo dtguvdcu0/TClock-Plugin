@@ -4,6 +4,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include "card_private_acl.h"
+#include "card_master.h"
 #include "card_sync_network.h"
 #include <wincrypt.h>
 #include <winrt/Windows.Data.Json.h>
@@ -30,7 +31,12 @@ inline HANDLE Launch(const std::wstring& executable,const std::vector<std::wstri
     std::wstring command=Quote(executable);for(const auto& argument:arguments)command+=L" "+Quote(argument);
     STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;
     PROCESS_INFORMATION child{};
-    if(!CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child))return nullptr;
+    // The worker opens key material only with the master key this process holds, handed over in its environment.
+    auto environment=tcard_master::Environment();
+    const BOOL created=CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|(environment.empty()?0:CREATE_UNICODE_ENVIRONMENT),
+        environment.empty()?nullptr:environment.data(),nullptr,&startup,&child);
+    if(!environment.empty())SecureZeroMemory(environment.data(),environment.size()*sizeof(wchar_t));
+    if(!created)return nullptr;
     CloseHandle(child.hThread);pid=child.dwProcessId;return child.hProcess;
 }
 // IPC package files trust only the current Windows user (plus SYSTEM), never arbitrary local writers.
@@ -99,17 +105,20 @@ inline std::wstring Token()
     GUID guid{};wchar_t text[40]{};if(FAILED(CoCreateGuid(&guid))||!StringFromGUID2(guid,text,40))throw std::runtime_error("Control token unavailable");
     return std::wstring(text+1,36);
 }
-inline bool Seal(const std::wstring& plain,std::wstring& sealed,bool open=false)
+// Bound, in hexadecimal characters, of a sealed key-change journal. Such a journal lists every stored file, so it needs far
+// more than the default bound of Seal, which stays small for the short control records read from shared places.
+constexpr size_t sealedJournal=tcard_asset::max_file;
+inline bool Seal(const std::wstring& plain,std::wstring& sealed,bool open=false,size_t limit=65536)
 {
     sealed.clear();std::vector<BYTE> bytes;
-    if(open){if(plain.size()>65536||plain.size()%2)return false;
+    if(open){if(plain.size()>limit||plain.size()%2)return false;
         for(size_t i=0;i<plain.size();i+=2){auto digit=[](wchar_t c){return c>=L'0'&&c<=L'9'?c-L'0':c>=L'a'&&c<=L'f'?c-L'a'+10:-1;};
             const int a=digit(plain[i]),b=digit(plain[i+1]);if(a<0||b<0)return false;bytes.push_back(static_cast<BYTE>((a<<4)|b));}
     }else bytes=tcard_asset::encode(plain);
     const wchar_t domain[]=L"TCard.KeyControl.v1";DATA_BLOB entropy{sizeof(domain),reinterpret_cast<BYTE*>(const_cast<wchar_t*>(domain))};
     DATA_BLOB input{static_cast<DWORD>(bytes.size()),bytes.data()},output{};
-    const bool okay=(open?CryptUnprotectData(&input,nullptr,&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output):
-        CryptProtectData(&input,L"TCard key control",&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output))!=FALSE;
+    const bool okay=(open?tcard_master::UnprotectData(&input,nullptr,&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output):
+        tcard_master::ProtectData(&input,L"TCard key control",&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output))!=FALSE;
     SecureZeroMemory(bytes.data(),bytes.size());if(!okay)return false;
     struct Scope{DATA_BLOB value;~Scope(){SecureZeroMemory(value.pbData,value.cbData);LocalFree(value.pbData);}} scope{output};
     if(open){std::vector<BYTE> decoded(output.pbData,output.pbData+output.cbData);sealed=tcard_asset::decode(decoded);

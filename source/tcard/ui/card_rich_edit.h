@@ -121,6 +121,7 @@ inline void configure(HWND control,bool logical,double base,const std::wstring& 
         SendMessageW(control,EM_SETCHARFORMAT,SCF_ALL,reinterpret_cast<LPARAM>(&face));
         SendMessageW(control,EM_STOPGROUPTYPING,0,0);
     }
+    tcard_fonts::bind(control,family);
     value->logical=logical;value->base=base;value->family=family;value->paper=paper;value->ink=ink;value->editable=editable;
     SendMessageW(control,EM_SETBKGNDCOLOR,0,paper);
     SendMessageW(control,EM_SETEVENTMASK,0,SendMessageW(control,EM_GETEVENTMASK,0,0)|ENM_SELCHANGE|ENM_CHANGE);

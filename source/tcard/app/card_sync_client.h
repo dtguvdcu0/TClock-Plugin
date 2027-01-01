@@ -142,7 +142,7 @@ class Client {
     }
     bool atomicWaiting_=false;
     std::vector<std::wstring> refresh_;
-    std::wstring mailbox_,readyPhase_;
+    std::wstring mailbox_,readyPhase_;size_t tagsPlain_=0;
     Stamp readyStamp_,sentStamp_,receivedStamp_,appliedStamp_;
     ULONGLONG readyAt_=0,receivedAt_=0,retryAt_=0;
     bool receivedValid_=false;
@@ -270,6 +270,8 @@ public:
         status=L"sync.key_updated";return true;
     }
     // Classification never selects a different namespace or stages old native content.
+    // Rebuild this Windows account's protection of an intact encrypted store from the recovery words.
+    bool Rebind(const std::wstring& words){std::wstring ignored;admitted_=false;return Key(L"recover",words,ignored);}
     bool Match(const std::wstring& words,bool& same)
     {
         same=false;std::wstring result;
@@ -379,14 +381,14 @@ public:
         const auto directory=profile_+L"-control";if(!Protect(directory)){status=L"sync.key_failed";return false;}
         const auto token=Token();winrt::Windows::Data::Json::JsonObject request;
         request.Insert(L"Action",winrt::Windows::Data::Json::JsonValue::CreateStringValue(action));request.Insert(L"Words",winrt::Windows::Data::Json::JsonValue::CreateStringValue(words));
-        if(wcscmp(action,L"rotate")==0||wcscmp(action,L"merge")==0||wcscmp(action,L"replacement")==0)request.Insert(L"Native",winrt::Windows::Data::Json::JsonValue::CreateStringValue(storage_));
+        if(wcscmp(action,L"rotate")==0||wcscmp(action,L"merge")==0||wcscmp(action,L"replacement")==0||wcscmp(action,L"recover")==0)request.Insert(L"Native",winrt::Windows::Data::Json::JsonValue::CreateStringValue(storage_));
         if(wcscmp(action,L"replacement")==0)request.Insert(L"Job",winrt::Windows::Data::Json::JsonValue::CreateStringValue(job));
         auto plain=std::wstring(request.Stringify().c_str());std::wstring sealed;
         const bool protectedRequest=Seal(plain,sealed);SecureZeroMemory(plain.data(),plain.size()*sizeof(wchar_t));
         if(!protectedRequest||!Publish(directory,token+L".request",sealed)){status=L"sync.key_failed";return false;}
         std::vector<std::wstring> args{L"--key-service",L"--profile",profile_,L"--request",token};if(!from.empty())args.insert(args.end(),{L"--from-profile",from});
         DWORD child=0;control_=Launch(directory_+L"\\TCardSync.exe",args,child);bool okay=false;
-        if(control_&&wait(control_,(wcscmp(action,L"storage")==0||wcscmp(action,L"rotate")==0||wcscmp(action,L"merge")==0||wcscmp(action,L"replacement")==0)?120000:15000)==WAIT_OBJECT_0){
+        if(control_&&wait(control_,(wcscmp(action,L"storage")==0||wcscmp(action,L"rotate")==0||wcscmp(action,L"merge")==0||wcscmp(action,L"replacement")==0||wcscmp(action,L"recover")==0)?120000:15000)==WAIT_OBJECT_0){
             DWORD code=1;GetExitCodeProcess(control_,&code);CloseHandle(control_);control_=nullptr;
             if(!code&&Read(directory,token+L".response",sealed)&&Seal(sealed,plain,true)){
                 winrt::Windows::Data::Json::JsonObject result;
@@ -399,7 +401,7 @@ public:
         }
         if(!control_){DeleteFileW((directory+L"\\"+token+L".request").c_str());DeleteFileW((directory+L"\\"+token+L".response").c_str());}
         if(okay){sent_.clear();received_.clear();check_.clear();status=L"sync.key_updated";}
-        else if(status!=L"sync.key_invalid"&&status!=L"sync.rotation_pending")status=L"sync.key_failed";return okay;
+        else if(status!=L"sync.key_invalid"&&status!=L"sync.rotation_pending"&&status!=L"sync.recover_mismatch")status=L"sync.key_failed";return okay;
     }
     bool Check(const std::wstring& storage)
     {
@@ -514,6 +516,8 @@ public:
         }
         CloseHandle(process_);process_=nullptr;pid_=0;status=L"sync.off";return true;
     }
+    // Connected devices whose build has no tag exchange, as the running worker last reported.
+    size_t TagsPlain()const{return Running()?tagsPlain_:0;}
     bool Ready()
     {
         if(!Running()){if(process_)status=L"sync.failed";return false;}
@@ -527,6 +531,7 @@ public:
         if(!winrt::Windows::Data::Json::JsonObject::TryParse(text,object)||object.GetNamedNumber(L"Pid",0)!=pid_)return false;
         const std::wstring phase=object.GetNamedString(L"Status",L"sync.failed").c_str();
         status=phase==L"sync.ready"||phase==L"sync.pending"||phase==L"sync.peer_failed"||phase==L"sync.port_busy"?phase:L"sync.failed";
+        { const auto plain=object.GetNamedNumber(L"TagsPlain",0);tagsPlain_=plain>=1&&plain<=64?static_cast<size_t>(plain):0; }
         batchCap_=object.GetNamedBoolean(L"MailboxBatches",false);objectCap_=batchCap_&&object.GetNamedBoolean(L"MailboxObjects",false);sourceCap_=objectCap_&&object.GetNamedBoolean(L"MailboxSourceTarget",false);
         // Receipt-based batches carry only operations the worker has not committed. Full snapshots rewrote and
         // re-imported every note on each local edit, so use batches whenever this worker advertises them.
@@ -582,6 +587,10 @@ public:
     // released promptly. The export is retried after local writes settle; batch producers are not interrupted.
     void YieldExport(){if(exportTask_&&!exportTask_->batchMode&&!exportTask_->done.load()){exportTask_->yielded=true;exportTask_->worker.request_stop();}}
     bool Receiving()const{return receiveTask_!=nullptr;}
+    // Tags travel beside the note packages: the owner publishes its table, the worker returns what peers added.
+    bool PublishTags(const std::wstring& text){return !mailbox_.empty()&&Publish(mailbox_,L"tags-out.json",text);}
+    bool StampTags(Stamp& stamp,bool outgoing=false){return !mailbox_.empty()&&Fingerprint(mailbox_,outgoing?L"tags-out.json":L"tags-in.json",stamp);}
+    bool ReadTags(std::wstring& text){return !mailbox_.empty()&&Read(mailbox_,L"tags-in.json",text);}
     bool SendAsync(const std::wstring& storage)
     {
         if(!Ready())return false;ReplySource(storage);

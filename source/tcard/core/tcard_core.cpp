@@ -1386,7 +1386,10 @@ bool SaveCards(const std::wstring& filePath, std::vector<CardRecord>& cards, boo
         if (!created.dwLowDateTime && !created.dwHighDateTime) created=previous.createdUtc;
         if (!updated.dwLowDateTime && !updated.dwHighDateTime) updated=previous.updatedUtc;
         if (!created.dwLowDateTime && !created.dwHighDateTime) GetSystemTimeAsFileTime(&created);
-        if ((!previous.id.empty() && !unchanged && !tcard_sync::sync_importing) || (!updated.dwLowDateTime && !updated.dwHighDateTime)) GetSystemTimeAsFileTime(&updated);
+        // The update time tells when the text was last changed: colour, font, format and window size leave it alone.
+        // An empty title is stored under its placeholder name, so that is what it is compared as.
+        const bool rewritten = !previous.id.empty() && (previous.title != (next.title.empty() ? std::wstring(L"Untitled card") : next.title) || previous.source != next.source);
+        if ((rewritten && !tcard_sync::sync_importing) || (!updated.dwLowDateTime && !updated.dwHighDateTime)) GetSystemTimeAsFileTime(&updated);
         next.createdUtc=created;next.updatedUtc=updated;
         JsonObject display;
         display.Insert(L"Color", JsonValue::CreateStringValue(card.color.empty() ? L"#FFF5A8" : card.color));

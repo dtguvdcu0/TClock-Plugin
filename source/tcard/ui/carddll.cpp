@@ -16,6 +16,7 @@
 #include "card_edit_tools.h"
 #include "card_rich_edit.h"
 #include "card_fonts.h"
+#include "card_find.h"
 #include <commdlg.h>
 #pragma comment(lib, "comdlg32.lib")
 
@@ -66,6 +67,8 @@ struct TCARD_WUI_HOST__ {
     HWND closeButton = nullptr;
     bool appearanceOpen = false;
     HWND readEditor = nullptr;
+    HWND tagsLine = nullptr;
+    std::wstring tagsText;
     HFONT readFont = nullptr;
     HFONT uiFont = nullptr;
     HFONT buttonFont = nullptr;
@@ -97,6 +100,9 @@ constexpr int kEditSource = 5002;
 constexpr int kEditSave = 5003;
 constexpr int kEditCancel = 5004;
 constexpr int kEditClose = 5005;
+constexpr int kFindOpen = 5090; // WM_COMMAND: show the find bar for the text shown now (5030.. are the colour buttons)
+constexpr int kTagsLine = 5091; // the note's tags, one small line at the lower edge of the read view
+constexpr UINT kFindFollow = WM_APP + 40; // posted after a layout: the open find bar moves to the control shown now
 constexpr int kEditMinimize = 5011;
 constexpr int kEditAppearance = 5006;
 constexpr int kEditFontFamily = 5007;
@@ -287,6 +293,8 @@ static void sync_read_text(TCARD_WUI_HOST host)
     SendMessageW(control,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&selection));
     SendMessageW(control,EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));
     tcard_tools::preview_images(control,host->editing&&host->previewing?host->sourceEditor:nullptr);
+    // The document was built again: an open find bar colours its places anew.
+    if(host->window&&tcard_find::target(host->window)==control)tcard_find::refresh(host->window,true);
     update_vertical_scroll(control);
     if(redraw){
         SendMessageW(control,WM_SETREDRAW,TRUE,0);
@@ -329,8 +337,17 @@ static void layout_close_button(TCARD_WUI_HOST host,int width)
 static void layout_read_editor(TCARD_WUI_HOST host,int width,int height)
 {
  const int inset=card_px(host,16),top=card_px(host,(host->editing?40:36)+title_height_dip(host));
+ // The tag line sits beside the read view's Edit button (Markdown) or on a line of its own below the text.
+ const bool tags=host->tagsLine&&!host->editing&&!host->tagsText.empty();
  card_move_control(host->readEditor,inset,top,max(1,width-inset*2),
-  max(1,height-top-card_px(host,(host->editing||host->markdown)?42:16)));
+  max(1,height-top-card_px(host,(host->editing||host->markdown)?42:tags?34:16)));
+ if(host->tagsLine){
+  if(const HFONT lineFont=host->buttonFont?host->buttonFont:host->uiFont;lineFont&&reinterpret_cast<HFONT>(SendMessageW(host->tagsLine,WM_GETFONT,0,0))!=lineFont)
+   SendMessageW(host->tagsLine,WM_SETFONT,reinterpret_cast<WPARAM>(lineFont),TRUE);
+  const int left=host->markdown?card_px(host,76):inset;
+  card_move_control(host->tagsLine,left,height-card_px(host,host->markdown?32:26),max(1,width-left-inset),card_px(host,18));
+  ShowWindow(host->tagsLine,tags?SW_SHOWNA:SW_HIDE);
+ }
 }
 
 static void sync_legacy_state(TCARD_WUI_HOST host)
@@ -429,9 +446,10 @@ static void begin_edit(TCARD_WUI_HOST host)
     host->fontFamilyEditor = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP, tcard_ui::kPaperInsetDip, tcard_ui::kEditHeaderDip + 40, 180, 240, host->window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditFontFamily)), g_instance, nullptr);
     populate_font_families(host->fontFamilyEditor, host->window);
     tcard_fonts::select(host->fontFamilyEditor,host->fontFamilyText);
-    tcard_fonts::inheritance(host->fontFamilyEditor,false,host->inheritFontFamily);
+    tcard_fonts::defaults(true); // settings may have changed while no note window was open
+    tcard_fonts::inheritance(host->fontFamilyEditor,false,host->inheritFontFamily,host->markdown);
     host->fontSizeEditor = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, tcard_ui::kPaperInsetDip + 188, tcard_ui::kEditHeaderDip + 40, 68, 24, host->window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditFontSize)), g_instance, nullptr);
-    tcard_fonts::select_size(host->fontSizeEditor,host->fontSize,host->inheritFontSize);
+    tcard_fonts::select_size(host->fontSizeEditor,host->fontSize,host->inheritFontSize,host->markdown);
     HWND formatEditor = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VSCROLL | CBS_DROPDOWNLIST | WS_TABSTOP, tcard_ui::kPaperInsetDip, tcard_ui::kEditHeaderDip + 68, 140, 180, host->window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditMarkdown)), g_instance, nullptr);
     SendMessageW(formatEditor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tcard_text(L"format.rich", L"Text")));
     SendMessageW(formatEditor, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tcard_text(L"format.markdown", L"Markdown")));
@@ -481,6 +499,28 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
         host->window = hwnd;
     }
     if (!host) return DefWindowProcW(hwnd, message, wParam, lParam);
+    // Find in note: the bar searches the editor while typing and the read view otherwise.
+    if (message == kFindFollow || (message == WM_COMMAND && LOWORD(wParam) == kFindOpen)) {
+        const HWND shown = host->editing && !host->previewing ? host->sourceEditor : host->readEditor;
+        if (message == kFindFollow) tcard_find::retarget(hwnd, shown, shown == host->readEditor);
+        else if (shown && !(host->editing && host->appearanceOpen)) tcard_find::open(hwnd, shown, L"", shown == host->readEditor, host->uiFont, tcard_text(L"find.placeholder", L"Find in note"));
+        return 0;
+    }
+    if (message == WM_SIZE && tcard_find::active(hwnd)) PostMessageW(hwnd, kFindFollow, 0, 0);
+    // The tag line asks the owner for its tag choice, like the menu command.
+    if (message == WM_SETCURSOR && host->tagsLine && reinterpret_cast<HWND>(wParam) == host->tagsLine) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; } // the tag line can be clicked
+    if (message == WM_COMMAND && LOWORD(wParam) == kTagsLine && HIWORD(wParam) == STN_CLICKED) { if (host->callback) host->callback(10, host->callbackContext); return 0; }
+    if (message == tcard_find::moved_message()) { update_vertical_scroll(reinterpret_cast<HWND>(wParam)); return 0; }
+    if (message == tcard_find::closed_message()) return 0;
+    if (message == tcard_md::rendered_message()) { if (tcard_find::target(hwnd) == reinterpret_cast<HWND>(wParam)) tcard_find::refresh(hwnd, true); return 0; }
+    // Typing moves the places: they are looked up again.
+    if (message == WM_COMMAND && LOWORD(wParam) == kEditSource && HIWORD(wParam) == EN_CHANGE && tcard_find::target(hwnd) == host->sourceEditor) tcard_find::refresh(hwnd, false);
+    // A ballot box clicked in the read view: the owner switches that place of the source and saves; the new text comes back through the text state.
+    if (message == tcard_md::toggle_message()) {
+        if (!host->editing && host->markdown && !host->richHtml && host->callback && reinterpret_cast<HWND>(wParam) == host->readEditor && lParam >= 0 && lParam < 0x7fffffff)
+            host->callback(0x80000000u | static_cast<UINT>(lParam), host->callbackContext);
+        return 0;
+    }
     switch (message) {
     case WM_NCCALCSIZE:
         if (wParam) return 0;
@@ -520,6 +560,9 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
                 return TRUE;
             }
             if (item->CtlID != kEditClose && item->CtlID != kEditMinimize && item->CtlID != kMenuButton && !(item->CtlID>=kToolFirst&&item->CtlID<kToolFirst+kToolCount) && item->CtlID != kEditSave && item->CtlID != kEditCancel && item->CtlID != kEditAppearance) break;
+            if(item->CtlID==kToolFirst+11&&host->editing){
+                tcard_ui::paint_button(*item, host->state.backColor, host->state.textColor, host->buttonFont ? host->buttonFont : host->uiFont, false, true);return TRUE;
+            }
             if(item->CtlID>=kToolFirst&&item->CtlID<kToolFirst+kToolCount){
                 tcard_tools::paint(*item,static_cast<int>(item->CtlID-kToolFirst),host->state.backColor,host->state.textColor);return TRUE;
             }
@@ -626,7 +669,17 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
                 SetWindowTextW(host->sourceEditor,L"");
                 SendMessageW(host->sourceEditor,EM_SETTEXTMODE,(markdown?TM_PLAINTEXT:TM_RICHTEXT)|TM_MULTILEVELUNDO,0);
                 host->markdown=markdown;host->richHtml=!markdown;host->previewing=false;
-                if(markdown){SetWindowTextW(host->sourceEditor,text.c_str());host->draftReady=true;}
+                {   // A note following the global settings takes the defaults of its new format.
+                    const bool family=tcard_fonts::inherited(host->fontFamilyEditor),size=tcard_fonts::inherited(host->fontSizeEditor);
+                    tcard_fonts::inheritance(host->fontFamilyEditor,false,family,markdown);tcard_fonts::inheritance(host->fontSizeEditor,true,size,markdown);
+                    if(family)host->fontFamilyText=tcard_fonts::defaults(false,markdown).family;
+                    if(size)host->fontSize=static_cast<float>(tcard_fonts::defaults(false,markdown).size);
+                }
+                if(markdown){
+                    // The formatted editor's character format would stay on the plain text: take the window font as begin_edit does.
+                    SendMessageW(host->sourceEditor,EM_SETZOOM,0,0);SendMessageW(host->sourceEditor,WM_SETFONT,reinterpret_cast<WPARAM>(host->uiFont),TRUE);
+                    SetWindowTextW(host->sourceEditor,text.c_str());host->draftReady=true;
+                }
                 else host->draftReady=tcard_rich_edit::load(host->sourceEditor,tcard_rich::plain(text),host->fontSize,host->fontFamilyText,host->editColor,host->state.textColor,true,host->assetRoot);
                 host->loadingDraft=false;
                 if(!host->draftReady){EnableWindow(host->sourceEditor,FALSE);SetWindowTextW(GetDlgItem(hwnd,kToolStatus),tcard_text(L"status.load_failed",L"Load failed"));}
@@ -645,6 +698,11 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
     case WM_CTLCOLOREDIT:
         {
             const HWND control = reinterpret_cast<HWND>(lParam);
+            if (control == host->tagsLine && host->readBrush) {
+                SetBkColor(reinterpret_cast<HDC>(wParam), host->state.backColor);
+                SetTextColor(reinterpret_cast<HDC>(wParam), host->state.secondaryColor);
+                return reinterpret_cast<LRESULT>(host->readBrush);
+            }
             if (control == host->readEditor && host->readBrush) {
                 SetBkColor(reinterpret_cast<HDC>(wParam), host->state.backColor);
                 SetTextColor(reinterpret_cast<HDC>(wParam), host->state.textColor);
@@ -676,7 +734,7 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
         if(font){
             const HFONT previous=host->buttonFont;host->buttonFont=font;
-            for(int id:{kEditSave,kEditCancel,kEditAppearance,kToolStatus})if(HWND child=GetDlgItem(hwnd,id))SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
+            for(int id:{kEditSave,kEditCancel,kEditAppearance,kToolStatus,kTagsLine})if(HWND child=GetDlgItem(hwnd,id))SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
             for(int i=0;i<kToolCount;++i)if(HWND child=GetDlgItem(hwnd,kToolFirst+i))SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
             if(previous)DeleteObject(previous);
         }
@@ -714,13 +772,13 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
         if(host->editing){
             const bool family=tcard_fonts::inherited(host->fontFamilyEditor),size=tcard_fonts::inherited(host->fontSizeEditor);
             host->loadingDraft=true;
-            tcard_fonts::inheritance(host->fontFamilyEditor,false,family);
-            tcard_fonts::inheritance(host->fontSizeEditor,true,size);
+            tcard_fonts::inheritance(host->fontFamilyEditor,false,family,host->markdown);
+            tcard_fonts::inheritance(host->fontSizeEditor,true,size,host->markdown);
             host->loadingDraft=false;
             card_refresh_style(host);
         }
-        if(host->inheritFontFamily)host->fontFamilyText=tcard_fonts::defaults().family;
-        if(host->inheritFontSize)host->fontSize=static_cast<float>(tcard_fonts::defaults().size);
+        if(host->inheritFontFamily)host->fontFamilyText=tcard_fonts::defaults(false,host->markdown).family;
+        if(host->inheritFontSize)host->fontSize=static_cast<float>(tcard_fonts::defaults(false,host->markdown).size);
         update_read_font(host);release_render(host);
         if(!host->editing||host->previewing)sync_read_text(host);
         { RECT area{};GetClientRect(hwnd,&area);SendMessageW(hwnd,WM_SIZE,SIZE_RESTORED,MAKELPARAM(area.right,area.bottom)); }
@@ -752,17 +810,23 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
         {
             HMENU menu = CreatePopupMenu();
             if (!menu) return 0;
+            // Order: copy, note actions, window actions, delete last and alone. Same wording and order as the list menu.
+            CHARRANGE chosen{};SendMessageW(host->editing&&!host->previewing?host->sourceEditor:host->readEditor,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&chosen));
+            const UINT unselected=chosen.cpMin!=chosen.cpMax?0:MF_GRAYED;
+            const bool typing=host->editing&&!host->previewing;
+            if(typing)AppendMenuW(menu,MF_STRING|unselected,108,tcard_text(L"edit.cut",L"Cut"));
+            AppendMenuW(menu,MF_STRING|unselected,105,tcard_text(L"copy.selection",L"Copy"));
+            AppendMenuW(menu,MF_STRING|unselected,102,tcard_text(L"copy.plain",L"Copy selection as plain text"));
+            if(typing)AppendMenuW(menu,MF_STRING,109,tcard_text(L"edit.paste",L"Paste"));
+            AppendMenuW(menu,MF_STRING,107,tcard_text(L"copy.all",L"Select all"));
+            AppendMenuW(menu,MF_STRING,110,tcard_text(L"find.menu",L"Find in note... (Ctrl+F)"));
+            AppendMenuW(menu,MF_STRING,106,tcard_text(L"copy.body",L"Copy note text"));
+            AppendMenuW(menu,MF_STRING,101,tcard_text(L"copy.note",L"Copy title and note"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             if(!host->editing&&!host->markdown)AppendMenuW(menu, MF_STRING, 1, tcard_text(L"context.edit", L"Edit"));
             else if(!host->markdown)AppendMenuW(menu,MF_STRING,103,tcard_text(L"button.preview",L"Preview"));
             AppendMenuW(menu,MF_STRING,100,tcard_text(L"button.appearance",L"Appearance"));
-            AppendMenuW(menu,MF_STRING,101,tcard_text(L"copy.note",L"Copy title and note"));
-            AppendMenuW(menu,MF_STRING,102,tcard_text(L"copy.plain",L"Copy selection as plain text"));
             AppendMenuW(menu,MF_STRING,104,tcard_text(L"tool.image",L"Insert image..."));
-            AppendMenuW(menu, MF_STRING | (host->topmost ? MF_CHECKED : 0), 2, tcard_text(L"context.always_on_top", L"Always on top"));
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 4, tcard_text(L"context.show_list", L"Show list"));
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 5, tcard_text(L"context.delete", L"Delete"));
             HMENU clip = CreatePopupMenu();
             if (clip) {
                 AppendMenuW(clip, MF_STRING, 6, tcard_text(L"clip.new", L"Create new note"));
@@ -771,6 +835,12 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
                 AppendMenuW(clip, MF_STRING, 9, tcard_text(L"clip.undo", L"Undo last import"));
                 AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(clip), tcard_text(L"clip.menu", L"Import from clipboard"));
             }
+            AppendMenuW(menu, MF_STRING, 10, tcard_text(L"tags.note", L"Tags..."));
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (host->topmost ? MF_CHECKED : 0), 2, tcard_text(L"context.always_on_top", L"Always on top"));
+            AppendMenuW(menu, MF_STRING, 4, tcard_text(L"context.show_list", L"Show list"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, 5, tcard_text(L"context.delete", L"Delete"));
             POINT point{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             if (point.x == -1 && point.y == -1) GetCursorPos(&point);
             host->menuOpen=true;
@@ -778,8 +848,17 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LP
             DestroyMenu(menu);host->menuOpen=false;
             if(command==104){if(!host->editing)begin_edit(host);if(!host->editing||!host->draftReady)return 0;
                 if(host->appearanceOpen)SendMessageW(hwnd,WM_COMMAND,kEditAppearance,0);if(host->previewing)card_toggle_view(host);card_run_tool(host,12);return 0;}
+            if(command==110){SendMessageW(hwnd,WM_COMMAND,kFindOpen,0);return 0;}
             if(command==103){end_edit(host,true);return 0;}
             if(command==100){if(!host->editing)begin_edit(host);SendMessageW(hwnd,WM_COMMAND,kEditAppearance,0);return 0;}
+            if(command==108||command==109){if(host->editing&&!host->previewing)SendMessageW(host->sourceEditor,command==108?WM_CUT:WM_PASTE,0,0);return 0;}
+            if(command==105||command==106||command==107){
+                HWND editor=host->editing&&!host->previewing?host->sourceEditor:host->readEditor;
+                if(command==107){SetFocus(editor);SendMessageW(editor,EM_SETSEL,0,-1);return 0;}
+                if(host->markdown&&host->editing&&!host->previewing){if(command==105)SendMessageW(editor,WM_COPY,0,0);else tcard_rich_edit::copy_text(editor,read_window_text(editor));}
+                else tcard_rich_edit::copy(editor,command==106,false);
+                return 0;
+            }
             if(command==101||command==102){
                 HWND editor=host->editing&&!host->previewing?host->sourceEditor:host->readEditor;
                 if(host->markdown&&host->editing&&!host->previewing){
@@ -897,7 +976,7 @@ extern "C" TCARD_WUI_HOST WINAPI TCardWuiCreateCard(HWND owner)
     tcard_lang::initialize();
     load_title_preferences(host);
     host->window = CreateWindowExW(WS_EX_APPWINDOW, L"TCardWuiWindow", tcard_text(L"app.title", L"TCard"), WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-        120, 120, 340, 320, nullptr, nullptr, g_instance, host);
+        120, 120, MulDiv(520, static_cast<int>(GetDpiForSystem()), 96), MulDiv(480, static_cast<int>(GetDpiForSystem()), 96), nullptr, nullptr, g_instance, host); // size of a note window that was never resized
     if (!host->window) { delete host; return nullptr; }
     host->readEditor = CreateWindowExW(0, g_rich_edit ? L"RICHEDIT50W" : L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_READONLY | ES_NOHIDESEL | WS_VSCROLL | WS_TABSTOP, 0, 0, 120, 80, host->window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kReadBody)), g_instance, nullptr);
     if (!host->readEditor) { DestroyWindow(host->window); delete host; return nullptr; }
@@ -1125,6 +1204,11 @@ extern "C" BOOL WINAPI TCardWuiExecuteCommand(TCARD_WUI_HOST host, UINT command)
         if (host->callback) { host->callback(5, host->callbackContext); return TRUE; }
         return FALSE;
     }
+    // 10: the owner shows its tag choice for this note. Tags are not part of the note text, so a draft is left as it is.
+    if (command == 10) {
+        if (host->callback) { host->callback(10, host->callbackContext); return TRUE; }
+        return FALSE;
+    }
     return FALSE;
 }
 
@@ -1136,6 +1220,26 @@ extern "C" BOOL WINAPI TCardWuiIsTopmost(TCARD_WUI_HOST host)
 extern "C" BOOL WINAPI TCardWuiIsCardEditing(TCARD_WUI_HOST host)
 {
     return host && host->editing ? TRUE : FALSE;
+}
+
+extern "C" BOOL WINAPI TCardWuiSetCardTags(TCARD_WUI_HOST host, const WCHAR* text)
+{
+    if (!host || !host->window) return FALSE;
+    try {
+        const std::wstring value = text ? text : L"";
+        if (value == host->tagsText && (host->tagsLine || value.empty())) return TRUE;
+        host->tagsText = value;
+        if (!host->buttonFont && !value.empty()) host->buttonFont = CreateFontW(tcard_lang::g_code == L"ja" ? -12 : -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        if (!host->tagsLine && !value.empty()) {
+            host->tagsLine = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_NOTIFY | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS | SS_NOPREFIX | SS_CENTERIMAGE, 0, 0, 10, 10, host->window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTagsLine)), g_instance, nullptr);
+            if (host->tagsLine) SendMessageW(host->tagsLine, WM_SETFONT, reinterpret_cast<WPARAM>(host->buttonFont ? host->buttonFont : host->uiFont ? host->uiFont : GetStockObject(DEFAULT_GUI_FONT)), FALSE);
+        }
+        if (host->tagsLine) SetWindowTextW(host->tagsLine, value.c_str());
+        RECT client{}; GetClientRect(host->window, &client);
+        if (!host->editing) { layout_read_editor(host, client.right, client.bottom); InvalidateRect(host->window, nullptr, FALSE); }
+        return TRUE;
+    } catch (...) { return FALSE; }
 }
 
 extern "C" BOOL WINAPI TCardWuiCreateHost(HWND owner)

@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "card_sync_transport.h"
+#include "card_master.h"
 #include "card_sync_source.h"
 #include "card_native_root.h"
 #include "card_sync_store.h"
@@ -12,6 +13,7 @@
 #include "card_sync_remote.h"
 #include "card_sync_prepare.h"
 #include "card_sync_dependency_pool.h"
+#include "card_tag_wire.h"
 #include "../sync/compat/card_sync_session.h"
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
@@ -63,6 +65,8 @@ struct Io {
     bool sourceOnly=false,receiveOnly=false;std::wstring sourceTarget;bool streamWanted=false,stream=false;unsigned short localPort=0,remotePort=0;
     PeerSource* sourceProvider=nullptr;bool ownerWanted=false,ownerPeer=false;
     std::shared_ptr<std::atomic_bool> cancelled;
+    bool tags=false;std::wstring tagsOut,tagsIn; // Optional tag exchange, only with a peer that advertises it too.
+    bool tagless=false; // The peer could have offered tags in this session and did not: a build without them.
     bool selection=false;bool chunks=false;bool objects=false;bool bootstrap=false;bool targets=false;bool custody=false;bool dependencies=false;unsigned dependencyVersion=1;std::wstring receiver;std::wstring path;SessionReport* report=nullptr;
     tcard_prepare::Budget preparation;
     tcard_dependencies::Context dependencyContext;PreparedNote dependencyNote;std::unique_ptr<tcard_dependencies::Pool> dependencyPool;
@@ -210,6 +214,8 @@ static void sync_challenge(Tls& tls,Io& io,bool server,bool writing)
     if(writing){if(!tcard_protocol::Challenge(nonce))throw std::runtime_error("Fresh challenge unavailable");
         JsonObject data;data.Insert(L"Nonce",JsonValue::CreateStringValue(sync_encode({nonce.begin(),nonce.end()})));
         data.Insert(L"Selection",JsonValue::CreateNumberValue(1));data.Insert(L"Operations",JsonValue::CreateNumberValue(3));
+        // An unknown capability name is ignored by a build without it, which is then sent no tags at all.
+        if(tcard_tagwire::channel&&!io.ownerWanted)data.Insert(L"Tags",JsonValue::CreateNumberValue(1));
         if(io.sourceProvider)data.Insert(L"OwnerSource",JsonValue::CreateNumberValue(1));
         if(io.ownerWanted)data.Insert(L"OwnerSourceRequest",JsonValue::CreateNumberValue(1));
         if(io.streamWanted&&tcard_storage::Required(io.path)&&tcard_storage::Ready(io.path)){data.Insert(L"Persistent",JsonValue::CreateNumberValue(1));data.Insert(L"Port",JsonValue::CreateNumberValue(io.localPort));}
@@ -223,6 +229,10 @@ static void sync_challenge(Tls& tls,Io& io,bool server,bool writing)
         io.ownerPeer=data.GetNamedNumber(L"OwnerSource",0)==1;
         // Here server identifies the challenge author, not the local endpoint role.
         if(!server&&data.GetNamedNumber(L"OwnerSourceRequest",0)==1){io.ownerWanted=true;io.sourceOnly=true;}
+        // A session that fetches a replacement source carries notes one way only; tags stay out of it.
+        io.tags=tcard_tagwire::channel&&!io.ownerWanted&&!io.sourceOnly&&data.GetNamedNumber(L"Tags",0)==1;
+        // A peer that asks for a replacement source leaves tags out on purpose and is not counted.
+        io.tagless=tcard_tagwire::channel&&!io.tags&&!io.ownerWanted&&!io.sourceOnly&&data.GetNamedNumber(L"OwnerSourceRequest",0)!=1;
         io.chunks=data.GetNamedNumber(L"Chunks",0)==1&&tcard_storage::Required(io.path)&&tcard_storage::Ready(io.path);
         io.objects=data.GetNamedNumber(L"Objects",0)==1&&io.chunks;
         io.bootstrap=data.GetNamedNumber(L"Bootstrap",0)==1&&io.objects;
@@ -363,8 +373,10 @@ static void sync_payload(Tls& tls,Io& io,bool server,std::wstring& package,size_
         }
         if(discovery&&!discovery->empty()&&discovery->size()<=8192)data.Insert(L"Discovery",JsonObject::Parse(*discovery));
         if(application&&!application->empty()&&tcard_asset::encode(*application).size()<=262144)data.Insert(L"Application",JsonObject::Parse(*application));
+        if(io.tags&&phase&&*phase==L"inventory"&&!io.tagsOut.empty())try{data.Insert(L"Tags",JsonObject::Parse(io.tagsOut));}catch(...){}
         if(control)tcard_source_witness::Control(data);
         auto plain=tcard_asset::encode(std::wstring(data.Stringify()));
+        if(plain.size()>tcard_asset::max_file&&data.HasKey(L"Tags")){data.Remove(L"Tags");plain=tcard_asset::encode(std::wstring(data.Stringify()));}
         if(plain.size()>tcard_asset::max_file&&data.HasKey(L"Application")){data.Remove(L"Application");plain=tcard_asset::encode(std::wstring(data.Stringify()));}
         if(phase&&*phase==L"delta"&&tcard_remote::DependencyPacket(package)){sync_dependency_send(tls,io,server,data,package);return;}
         if(phase&&*phase==L"delta"&&data.GetNamedObject(L"Data").GetNamedObject(L"Delta").HasKey(L"ObjectVersion")){
@@ -389,6 +401,8 @@ static void sync_payload(Tls& tls,Io& io,bool server,std::wstring& package,size_
         if(!transfer.empty()&&(!io.selection||(transfer!=L"inventory"&&transfer!=L"delta")||!phase))throw std::runtime_error("Unexpected selected transfer");
         if(phase)*phase=transfer;
         auto verified=std::wstring(data.GetNamedObject(L"Data").Stringify());pending=static_cast<size_t>(count);package=std::move(verified);
+        // Like the other optional metadata, an unusable tag object never discards authenticated note data.
+        io.tagsIn.clear();if(io.tags&&transfer==L"inventory")try{if(data.HasKey(L"Tags")){auto value=std::wstring(data.GetNamedObject(L"Tags").Stringify());if(value.size()<=tcard_tagwire::maxTable+4096)io.tagsIn=std::move(value);}}catch(...){io.tagsIn.clear();}
         if(application){application->clear();try{if(data.HasKey(L"Application")){const auto value=std::wstring(data.GetNamedObject(L"Application").Stringify());
             if(tcard_asset::encode(value).size()<=262144)*application=value;}}catch(...){}}
         // Invalid optional metadata must not discard successfully authenticated note data.
@@ -434,7 +448,7 @@ bool PersistCredentials(const std::wstring& path,const Credentials& credentials,
         session::sync_validate(credentials);session::sync_bind(path,credentials);
         DATA_BLOB entropy{static_cast<DWORD>(credentials.space.size()*sizeof(wchar_t)),reinterpret_cast<BYTE*>(const_cast<wchar_t*>(credentials.space.data()))};
         DATA_BLOB plain{32,const_cast<BYTE*>(credentials.transportKey.data())},encrypted{};
-        if(!CryptProtectData(&plain,L"TCard local synchronization",&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))throw std::runtime_error("Cannot protect transport key");
+        if(!tcard_master::ProtectData(&plain,L"TCard local synchronization",&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))throw std::runtime_error("Cannot protect transport key");
         struct Scope{BYTE* bytes;DWORD size;~Scope(){SecureZeroMemory(bytes,size);LocalFree(bytes);}} scope{encrypted.pbData,encrypted.cbData};
         std::wstring hex;for(DWORD i=0;i<encrypted.cbData;++i){const auto b=encrypted.pbData[i];hex+=L"0123456789abcdef"[b>>4];hex+=L"0123456789abcdef"[b&15];}
         JsonObject object;object.Insert(L"Version",JsonValue::CreateNumberValue(1));object.Insert(L"Space",JsonValue::CreateStringValue(credentials.space));object.Insert(L"ProtectedKey",JsonValue::CreateStringValue(hex));
@@ -457,7 +471,7 @@ bool ReadCredentials(const std::wstring& path,Credentials& credentials,std::wstr
         for(size_t i=0;i<hex.size();i+=2)bytes.push_back(static_cast<BYTE>((digit(hex[i])<<4)|digit(hex[i+1])));
         DATA_BLOB encrypted{static_cast<DWORD>(bytes.size()),bytes.data()},plain{};
         DATA_BLOB entropy{static_cast<DWORD>(credentials.space.size()*sizeof(wchar_t)),reinterpret_cast<BYTE*>(credentials.space.data())};
-        if(!CryptUnprotectData(&encrypted,nullptr,&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))throw std::runtime_error("Cannot unprotect transport key");
+        if(!tcard_master::UnprotectData(&encrypted,nullptr,&entropy,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))throw std::runtime_error("Cannot unprotect transport key");
         struct Scope{BYTE* bytes;DWORD size;~Scope(){SecureZeroMemory(bytes,size);LocalFree(bytes);}} scope{plain.pbData,plain.cbData};
         if(plain.cbData!=32)throw std::runtime_error("Invalid transport key size");memcpy(credentials.transportKey.data(),plain.pbData,32);session::sync_validate(credentials);return true;
     }catch(const std::exception& e){session::sync_error(error,e);SecureZeroMemory(credentials.transportKey.data(),32);return false;}catch(...){error=L"Credential loading failed";SecureZeroMemory(credentials.transportKey.data(),32);return false;}
@@ -534,6 +548,8 @@ static void sync_reply(session::Tls& tls,session::Io& io,const std::wstring& pat
     if(discovery&&!introduction.empty())try{offer=discovery->Offer(remote);}catch(...){}
     std::wstring localApplication;if(application)try{application->Observe(peerApplication,peerInventory,advertised);localApplication=application->Offer(advertised);
     }catch(...){/* Preserve note transfer if optional delivery persistence is unavailable. */}
+    io.tagsOut.clear();if(io.tags&&phase==L"inventory"&&!io.tagsIn.empty()&&tcard_tagwire::channel)io.tagsOut=tcard_tagwire::channel->Reply(io.receiver.empty()?std::to_wstring(remote):io.receiver,io.tagsIn);
+    if(phase==L"inventory"&&tcard_tagwire::channel&&(io.tags||io.tagless))tcard_tagwire::channel->Seen(io.receiver.empty()?std::to_wstring(remote):io.receiver,io.tags);
     session::sync_payload(tls,io,true,reply,received.pending,true,&offer,&phase,&localApplication);
     if(discovery&&!introduction.empty())try{discovery->Accept(introduction,remote);}catch(...){}
     report.received=received;report.peerPending=peerPending;report.payloadEncrypted=true;report.selected=!phase.empty();
@@ -564,11 +580,15 @@ static bool sync_round(session::Tls& tls,session::Io& io,const std::wstring& pat
     std::wstring introduction;if(discovery)try{introduction=discovery->Offer(addressValue);}catch(...){}
     if(phase==L"delta"){if(tcard_remote::DependencyPacket(package)){const auto context=session::sync_dependency_context(io,package,false);sync_measure(selectedDelta,report,true,&context);}else sync_measure(selectedDelta,report,true);}
     else if(phase!=L"inventory")sync_measure(package,report,true);
+    const bool tagRound=io.tags&&!source&&phase==L"inventory"&&tcard_tagwire::channel;const auto tagPeer=io.receiver.empty()?std::to_wstring(addressValue):io.receiver;
+    io.tagsOut.clear();if(tagRound)io.tagsOut=tcard_tagwire::channel->Request(tagPeer);
+    if(!source&&phase==L"inventory"&&tcard_tagwire::channel&&(io.tags||io.tagless))tcard_tagwire::channel->Seen(tagPeer,io.tags);
     size_t outgoingPending=0;session::sync_payload(tls,io,false,package,outgoingPending,true,&introduction,&phase,&localApplication);
     // Peer reply preparation is awaited from the successful end of our request transfer.
     if(io.selection){io.preparation.Begin(session::Clock::now(),io.stop.stop_requested());io.deadline=io.preparation.expires;}
     session::sync_payload(tls,io,true,package,report.peerPending,false,discovery?&introduction:nullptr,&phase,application?&peerApplication:nullptr);report.payloadEncrypted=true;
     if(phase!=requested)throw std::runtime_error("Selected phase differs from request");
+    if(tagRound&&!io.tagsIn.empty())tcard_tagwire::channel->Accept(tagPeer,io.tagsIn);
     if(discovery&&!introduction.empty())try{discovery->Accept(introduction,addressValue);}catch(...){}
     if(phase==L"inventory"){
         peerHeader=selection::Read(package);peerCustody=io.custody?tcard_remote::PeerCustody(package):L"";report.selected=true;

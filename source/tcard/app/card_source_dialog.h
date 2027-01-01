@@ -47,10 +47,13 @@ struct CardSourceDialog {
         });}catch(...){phase=Phase::Failed;done=true;throw;}
     }
 };
-std::wstring card_source_endpoint(HWND hwnd,const tcard_bridge::Settings& settings)
+// reason (optional): 0 usable or nothing entered, 1 not one IPv4 address with a port, 2 refused by this PC's allow/deny lists.
+std::wstring card_source_endpoint(HWND hwnd,const tcard_bridge::Settings& settings,int* reason=nullptr)
 {
     std::vector<tcard_net::Peer> peers;std::vector<tcard_net::Rule> allow,deny;const auto text=window_text(GetDlgItem(hwnd,1821));
-    if(!tcard_net::ParsePeers(text,settings.peerPort?settings.peerPort:settings.listenPort,peers)||peers.size()!=1||!tcard_net::ParseRules(settings.whitelist,allow)||!tcard_net::ParseRules(settings.blacklist,deny)||!tcard_net::IsAllowed(peers[0].address,allow,deny))return L"";
+    if(reason)*reason=0;
+    if(!tcard_net::ParsePeers(text,settings.peerPort?settings.peerPort:settings.listenPort,peers)||peers.size()!=1){if(reason&&text.find_first_not_of(L" \t")!=std::wstring::npos)*reason=1;return L"";}
+    if(!tcard_net::ParseRules(settings.whitelist,allow)||!tcard_net::ParseRules(settings.blacklist,deny)||!tcard_net::IsAllowed(peers[0].address,allow,deny)){if(reason)*reason=2;return L"";}
     return peers[0].ip+L":"+std::to_wstring(peers[0].port);
 }
 void card_source_update(HWND hwnd,CardSourceDialog& state)
@@ -62,9 +65,14 @@ void card_source_update(HWND hwnd,CardSourceDialog& state)
     else if(phase==Phase::Building){key=L"sync.source_building";fallback=L"Verifying originals and preparing the replacement...";}
     else if(phase==Phase::Ready){key=L"sync.source_ready";fallback=L"Verified. Replacement selects the source contents and keeps your old notes/history in encrypted recovery.";}
     else if(phase==Phase::Failed||state.blocked){key=L"sync.source_failed";fallback=L"Download could not finish. Check the source and IP rules. Existing data and the protected download are kept.";}
-    SetDlgItemTextW(hwnd,1823,tcard_text(key,fallback));EnableWindow(GetDlgItem(hwnd,1821),done&&!state.closing&&!state.blocked&&phase!=Phase::Ready);
-    bool reuse=false;std::wstring endpoint;try{const auto settings=tcard_bridge::ReadSettings(preferences_path());endpoint=card_source_endpoint(hwnd,settings);if(done&&!state.blocked&&!endpoint.empty())reuse=state.Reuse(endpoint,settings);}catch(...){state.blocked=true;}
-    SetDlgItemTextW(hwnd,1824,reuse?tcard_text(L"sync.source_resume",L"Resume download"):tcard_text(L"sync.source_start",L"Start new download"));
+    EnableWindow(GetDlgItem(hwnd,1821),done&&!state.closing&&!state.blocked&&phase!=Phase::Ready);
+    bool reuse=false;std::wstring endpoint;int reason=0;try{const auto settings=tcard_bridge::ReadSettings(preferences_path());endpoint=card_source_endpoint(hwnd,settings,&reason);if(done&&!state.blocked&&!endpoint.empty())reuse=state.Reuse(endpoint,settings);}catch(...){state.blocked=true;}
+    // While nothing runs, say why the start button is unavailable instead of leaving it silently disabled.
+    if(done&&!state.closing&&!state.blocked&&phase!=Phase::Ready&&reason==1){key=L"sync.source_format";fallback=L"Enter one address as IPv4:port, for example 192.168.0.10:49021 (the source PC's listening port).";}
+    else if(done&&!state.closing&&!state.blocked&&phase!=Phase::Ready&&reason==2){key=L"sync.source_denied";fallback=L"This address is not allowed by this PC's sync allow list (or is on its deny list). Add it under Sync settings, then try again.";}
+    const std::wstring status=tcard_text(key,fallback);if(window_text(GetDlgItem(hwnd,1823))!=status)SetDlgItemTextW(hwnd,1823,status.c_str());
+    const std::wstring caption=reuse?tcard_text(L"sync.source_resume",L"Resume download"):tcard_text(L"sync.source_start",L"Start new download");
+    if(window_text(GetDlgItem(hwnd,1824))!=caption)SetDlgItemTextW(hwnd,1824,caption.c_str()); // The timer runs every 100 ms; an unchanged caption must not repaint.
     EnableWindow(GetDlgItem(hwnd,1824),done&&!state.closing&&!state.blocked&&!endpoint.empty()&&phase!=Phase::Ready);
     EnableWindow(GetDlgItem(hwnd,IDOK),done&&!state.closing&&phase==Phase::Ready);EnableWindow(GetDlgItem(hwnd,IDCANCEL),!state.closing);
 }
@@ -80,10 +88,10 @@ INT_PTR CALLBACK card_source_proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
         control(L"STATIC",tcard_text(L"sync.source_endpoint",L"Source PC (IPv4:port)"),0,1820,8,8,344,12);
         control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWN|CBS_AUTOHSCROLL|WS_VSCROLL,1821,8,24,344,80);SendDlgItemMessageW(hwnd,1821,CB_LIMITTEXT,32,0);
         control(L"STATIC",tcard_text(L"sync.source_help",L"Keep TCard and synchronization running on the source PC. Your saved local data is encrypted and kept."),0,1822,8,44,344,20);
-        control(L"STATIC",L"",0,1823,8,68,344,20);
-        control(L"BUTTON",L"",WS_TABSTOP|BS_PUSHBUTTON,1824,8,92,104,16);
-        control(L"BUTTON",tcard_text(L"sync.source_confirm",L"Replace and join"),WS_TABSTOP|BS_PUSHBUTTON,IDOK,128,92,104,16);
-        control(L"BUTTON",tcard_text(L"button.cancel",L"Cancel"),WS_TABSTOP|BS_DEFPUSHBUTTON,IDCANCEL,248,92,104,16);
+        control(L"STATIC",L"",0,1823,8,68,344,28);
+        control(L"BUTTON",L"",WS_TABSTOP|BS_PUSHBUTTON,1824,8,100,104,16);
+        control(L"BUTTON",tcard_text(L"sync.source_confirm",L"Replace and join"),WS_TABSTOP|BS_PUSHBUTTON,IDOK,128,100,104,16);
+        control(L"BUTTON",tcard_text(L"button.cancel",L"Cancel"),WS_TABSTOP|BS_DEFPUSHBUTTON,IDCANCEL,248,100,104,16);
         const auto settings=tcard_bridge::ReadSettings(preferences_path());std::vector<tcard_net::Peer> peers;tcard_net::ParsePeers(tcard_bridge::EditPeers(settings),settings.listenPort,peers);
         for(const auto& peer:peers){const auto text=peer.ip+L":"+std::to_wstring(peer.port);SendDlgItemMessageW(hwnd,1821,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text.c_str()));}
         if(!peers.empty())SetDlgItemTextW(hwnd,1821,(peers[0].ip+L":"+std::to_wstring(peers[0].port)).c_str());
@@ -108,7 +116,7 @@ bool card_choose_source(HWND owner,const std::wstring& words,std::wstring& job)
 {
     CardSourceDialog state;state.directory=g_sync_client.Directory();state.native=g_file_path;state.profile=g_sync_client.Profile();state.words=words;
     struct Active{Active(){g_source_dialog=true;}~Active(){g_source_dialog=false;}} active;
-    DLGTEMPLATE dialog{};dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT;dialog.cx=360;dialog.cy=116;
+    DLGTEMPLATE dialog{};dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT;dialog.cx=360;dialog.cy=124;
     std::vector<WORD> data(sizeof(dialog)/sizeof(WORD));memcpy(data.data(),&dialog,sizeof(dialog));data.insert(data.end(),{0,0,0,9});const wchar_t face[]=L"Segoe UI";data.insert(data.end(),face,face+ARRAYSIZE(face));
     const auto result=DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(data.data()),owner,card_source_proc,reinterpret_cast<LPARAM>(&state));
     if(result!=IDOK)return false;job=state.Job();return !job.empty();

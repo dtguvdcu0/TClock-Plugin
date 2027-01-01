@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <richedit.h>
 #include <string>
+#include "card_fonts.h"
 
 namespace tcard_edit {
 constexpr UINT_PTR subclass_id = 0x54434544;
@@ -83,6 +84,8 @@ inline HWND create(HWND parent, int id, UINT save, const wchar_t* text, int x, i
     if (module) {
         SendMessageW(window, EM_SETTEXTMODE, (styled ? TM_RICHTEXT : TM_PLAINTEXT) | TM_MULTILEVELUNDO, 0);
         SendMessageW(window, EM_SETUNDOLIMIT, 32, 0);
+        // The Markdown source is shown in the interface face, which has no Japanese glyphs of its own; rich notes are bound again when configured.
+        tcard_fonts::bind(window, L"Segoe UI");
         SendMessageW(window, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SCROLL);
         SendMessageW(window, EM_EXLIMITTEXT, 0, 2 * 1024 * 1024);
     } else SendMessageW(window, EM_SETLIMITTEXT, 2 * 1024 * 1024, 0);

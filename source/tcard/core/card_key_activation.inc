@@ -21,12 +21,12 @@ void key_check_roots(const std::wstring& native,const std::wstring& profile){
     key_require(store_find_root(key_extend(control)).empty(),"Activation control must be outside encrypted roots");
 }
 JsonObject key_read(const std::wstring& directory,const wchar_t* name){
-    std::wstring sealed,plain;key_require(tcard_bridge::Read(key_extend(directory),name,sealed)&&tcard_bridge::Seal(sealed,plain,true),"Activation journal authentication failed");
+    std::wstring sealed,plain;key_require(tcard_bridge::Read(key_extend(directory),name,sealed)&&tcard_bridge::Seal(sealed,plain,true,tcard_bridge::sealedJournal),"Activation journal authentication failed");
     struct Clear{std::wstring& value;~Clear(){SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}} clear{plain};return JsonObject::Parse(plain);
 }
 void key_write(const std::wstring& directory,const wchar_t* name,const JsonObject& record){
     auto plain=std::wstring(record.Stringify());std::wstring sealed;const auto protectedRecord=tcard_bridge::Seal(plain,sealed);SecureZeroMemory(plain.data(),plain.size()*sizeof(wchar_t));
-    key_require(protectedRecord&&tcard_bridge::Publish(key_extend(directory),name,sealed),"Activation journal publication failed");
+    key_require(protectedRecord&&sealed.size()<=tcard_bridge::sealedJournal&&tcard_bridge::Publish(key_extend(directory),name,sealed),"Activation journal publication failed");
 }
 std::wstring key_encode(const auto& bytes){std::wstring result;for(auto byte:bytes){result+=L"0123456789abcdef"[byte>>4];result+=L"0123456789abcdef"[byte&15];}return result;}
 void key_decode(const std::wstring& value,auto& bytes){

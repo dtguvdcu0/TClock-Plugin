@@ -16,7 +16,8 @@ inline constexpr const wchar_t* keys[]={L"tool.bold",L"tool.italic",L"tool.under
 inline constexpr const wchar_t* tips[]={L"Bold",L"Italic",L"Underline",L"Strikethrough",L"List",L"Text color",L"Selection scale (%)",L"Today's stopping point",L"Heading",L"Link",L"Code",L"Edit / Preview",L"Insert image..."};
 inline std::span<const int> items(bool markdown,bool preview=false)
 {
-    static constexpr int rich[]={0,1,2,3,4,5,6,7,12},md[]={0,1,3,8,4,9,10,7,12,11},view[]={11};
+    // Markdown: the Edit/Preview switch comes first, so a narrow window never cuts it off.
+    static constexpr int rich[]={0,1,2,3,4,5,6,7,12},md[]={11,0,1,3,8,4,9,10,7,12},view[]={11};
     return preview?std::span<const int>(view):markdown?std::span<const int>(md):std::span<const int>(rich);
 }
 inline const wchar_t* text(const wchar_t* key,const wchar_t* fallback){static thread_local std::wstring value;value=tcard_lang::text(key,fallback);return value.c_str();}

@@ -8,10 +8,17 @@
 #include "../ui/card_rich_edit.h"
 #include "../ui/card_edit_tools.h"
 #include "../ui/card_fonts.h"
+#include "../ui/card_find.h"
 #include "../core/card_download.h"
 #include "../core/card_web.h"
 #include <thread>
 #include "card_sync_client.h"
+#include "../core/card_portal_merge.h"
+#include "../core/card_portal_lines.h"
+#include "card_portal_host.h"
+#include <atomic>
+#include <deque>
+#include <mutex>
 // Shared log/transport types must be declared before the local UI anonymous namespace.
 #include "../core/card_connection_log.h"
 
@@ -32,11 +39,8 @@ constexpr int kList = 1001;
 constexpr int kPreview = 1002;
 constexpr int kNew = 1003;
 constexpr int kOpen = 1004;
-constexpr int kTitleEditor = 1005;
-constexpr int kSourceEditor = 1006;
-constexpr int kEdit = 1007;
-constexpr int kSave = 1008;
-constexpr int kCancel = 1009;
+constexpr wchar_t kOpenGlyph[] = L"\uE8A7"; // "Open in new window" of Segoe MDL2 Assets: the pop-out button's face.
+constexpr int kEdit = 1007; // Trash view only: "Delete permanently". Notes are edited in their own window.
 constexpr int kSearch = 1010;
 constexpr int kClearSearch = 1011;
 constexpr int kColorYellow = 1012;
@@ -45,28 +49,29 @@ constexpr int kColorBlue = 1014;
 constexpr int kColorPink = 1015;
 constexpr int kColorLavender = 1016;
 constexpr int kColorNeutral = 1017;
-constexpr int kAppearance = 1018;
-constexpr int kFontFamily = 1019;
-constexpr int kFontSize = 1020;
+constexpr int kColorWhite = 1045; // Offered by the note window from the start; the list and settings now match it.
 constexpr int kDelete = 1021;
-constexpr int kMarkdown = 1022;
 constexpr int kSearchLabel = 1024;
 constexpr int kHeading = 1025;
 constexpr int kViewButton = 1040;
 constexpr int kTrashInfo = 1041;
-constexpr int kEditorToolFirst = 5400;
 constexpr int kContextOpen = 1101;
-constexpr int kContextEdit = 1102;
 constexpr int kContextDelete = 1103;
+constexpr int kContextCopy = 1104, kContextSelect = 1105, kContextBody = 1106, kContextNote = 1107, kContextFind = 1108;
 constexpr UINT_PTR kTimer = 1;
 constexpr UINT_PTR kClipTimer = 2;
 constexpr UINT_PTR kSyncTimer = 3;
 constexpr UINT_PTR kTrashTimer = 4;
-constexpr UINT kRendererEdit = WM_APP + 1;
 constexpr UINT kRendererSave = WM_APP + 2;
 constexpr UINT kRendererShowList = WM_APP + 3;
 constexpr UINT kRendererClip = WM_APP + 6;
 constexpr UINT kRendererDelete = WM_APP + 4;
+constexpr UINT kRendererTags = WM_APP + 5;
+constexpr UINT kRendererToggle = WM_APP + 7;
+// Resident mode (--agent, the argument the other TClock mini-apps use): no window at start and no icon; an ordinary
+// start shows the window, and closing it hides it again. "TCard.exe --exit" or a WM_CLOSE from outside ends it.
+bool g_agent = false, g_agent_hide = false;
+std::wstring g_language_argument; // --lang from the command line; applies to this run and is not saved.
 HICON g_app_icon = nullptr;
 HICON g_app_icon_small = nullptr;
 bool g_owns_app_icon = false;
@@ -92,25 +97,13 @@ HWND g_main = nullptr;
 HWND g_list = nullptr;
 HWND g_search = nullptr;
 HWND g_preview = nullptr;
-HWND g_title_editor = nullptr;
 HWND g_title_line = nullptr;
-HWND g_source_editor = nullptr;
 HWND g_detail_title = nullptr;
 HWND g_empty_state = nullptr;
 HWND g_clear_search = nullptr;
-HWND g_font_family_editor = nullptr;
-HWND g_font_size_editor = nullptr;
-HWND g_markdown = nullptr;
 HMODULE g_renderer = nullptr;
 HMODULE g_rich_edit = nullptr;
-bool g_editing = false;
 bool g_main_moving = false;
-bool g_editor_markdown=false,g_editor_saving=false;
-std::wstring g_editor_id;
-bool g_editor_preview=false,g_editor_menu_open=false;
-HWND g_editor_tooltip=nullptr;
-std::wstring g_editor_tips[tcard_tools::count];
-bool g_appearance_open = false;
 decltype(&TCardWuiExecuteCommand) g_execute_card=nullptr;
 decltype(&TCardWuiCreateHost) g_create = nullptr;
 decltype(&TCardWuiDestroyHost) g_destroy = nullptr;
@@ -130,6 +123,7 @@ decltype(&TCardWuiGetCardTextState) g_get_card_text_state = nullptr;
 decltype(&TCardWuiSetCardCommandCallback) g_set_card_callback = nullptr;
 decltype(&TCardWuiSetCardSaveCallback) g_set_card_save_callback = nullptr;
 decltype(&TCardWuiIsCardEditing) g_is_card_editing = nullptr;
+decltype(&TCardWuiSetCardTags) g_set_card_tags = nullptr; // optional: an older renderer has no tag line
 std::wstring g_file_path;
 unsigned g_history_limit = 0;
 tcard_bridge::Client g_sync_client;
@@ -148,7 +142,7 @@ void card_purge_trash(HWND hwnd)
         const bool okay=g_trash_task->result;g_trash_task.reset();
         SetTimer(hwnd,kTrashTimer,okay?60*60*1000:60*1000,nullptr);if(g_trash_mode)card_set_view(true);return;
     }
-    if(!IsWindowEnabled(hwnd)||g_appearance_open||g_editing)return;
+    if(!IsWindowEnabled(hwnd))return;
     try{
         auto task=std::make_unique<TrashTask>();auto* state=task.get();const auto path=g_file_path;
         task->worker=std::jthread([state,path]{
@@ -173,6 +167,14 @@ HBRUSH g_preview_brush = nullptr;
 HFONT g_ui_font = nullptr;
 HFONT g_button_font = nullptr;
 HFONT g_heading_font = nullptr;
+HFONT g_chip_font = nullptr, g_icon_font = nullptr; // Tag labels (one face for Japanese and Latin) / symbol buttons.
+HWND g_detail_dates = nullptr, g_tips = nullptr;
+// Top of the list column: search field, then Delete and New on the same row.
+constexpr int kSearchLeft = 16, kSearchTop = 8, kRowHeight = 26;
+// The list column: the width the user chose (kept in TCard.ini) and the width in use, which a small window can
+// reduce down to the built-in one. The edge between list and note is dragged with the mouse.
+int g_list_width = 288, g_list_shown = 288; bool g_split_drag = false;
+inline int search_width() { return g_list_shown - 152; } // the row also holds Delete and New
 HFONT g_detail_title_font = nullptr;
 HFONT g_tile_title_font = nullptr;
 HFONT g_tile_excerpt_font = nullptr;
@@ -196,6 +198,7 @@ const wchar_t* tcard_color_name(int id)
     case kColorPink: return tcard_text(L"color.pink", L"Pink");
     case kColorLavender: return tcard_text(L"color.lavender", L"Lavender");
     case kColorNeutral: return tcard_text(L"color.neutral", L"Neutral");
+    case kColorWhite: return tcard_text(L"color.white", L"White");
     default: return L"";
     }
 }
@@ -217,6 +220,7 @@ constexpr ColorChoice kColorChoices[] = {
     { kColorPink, RGB(244, 213, 232), L"#F4D5E8", L"Pink" },
     { kColorLavender, RGB(233, 221, 247), L"#E9DDF7", L"Lavender" },
     { kColorNeutral, RGB(243, 241, 235), L"#F3F1EB", L"Neutral" },
+    { kColorWhite, RGB(255, 255, 255), L"#FFFFFF", L"White" },
 };
 
 bool card_window_live(const CardWindow* target)
@@ -229,14 +233,15 @@ bool card_window_live(const CardWindow* target)
     return false;
 }
 
-void set_editing(bool editing);
 
 void WINAPI renderer_command(UINT command, void* context)
 {
     if (command >= 6 && command <= 9 && g_main) { SendMessageW(g_main, kRendererClip, command, reinterpret_cast<LPARAM>(context)); return; }
-    if (command == 1 && g_main) SendMessageW(g_main, kRendererEdit, reinterpret_cast<WPARAM>(context), 0);
-    else if (command == 4 && g_main) SendMessageW(g_main, kRendererShowList, reinterpret_cast<WPARAM>(context), 0);
+    if (command == 4 && g_main) SendMessageW(g_main, kRendererShowList, reinterpret_cast<WPARAM>(context), 0);
     else if (command == 5 && g_main) SendMessageW(g_main, kRendererDelete, reinterpret_cast<WPARAM>(context), 0);
+    else if (command == 10 && g_main) SendMessageW(g_main, kRendererTags, reinterpret_cast<WPARAM>(context), 0);
+    // High bit: a ballot box was clicked in the note window; the rest is its place in the note's source.
+    else if ((command & 0x80000000u) && g_main) SendMessageW(g_main, kRendererToggle, reinterpret_cast<WPARAM>(context), command & 0x7fffffffu);
 }
 
 BOOL WINAPI renderer_save(void* context)
@@ -296,8 +301,11 @@ struct CardOwner {
         if(activation)CloseHandle(activation);
         if(mutex)CloseHandle(mutex);
     }
-    int acquire()
+    // request: 0 show the running TCard, 1 leave it as it is, 2 ask it to end.
+    int request=0;
+    int acquire(int wanted=0)
     {
+        request=wanted;
         const auto root=card_resolve_owner();if(root.empty())return -1;
         name=L"Local\\TCard.Owner."+tcard_asset::hash(tcard_asset::encode(root));
         mutex=CreateMutexW(nullptr,FALSE,name.c_str());if(!mutex)return -1;
@@ -306,16 +314,19 @@ struct CardOwner {
         const auto locked=WaitForSingleObject(mutex,0);
         owned=locked==WAIT_OBJECT_0||locked==WAIT_ABANDONED;
         if(!owned&&locked!=WAIT_TIMEOUT)return -1;
-        if(owned)return 1;
+        if(owned)return request==2?0:1; // Nothing is running: an exit request has nothing to do and starts nothing.
+        if(request==1)return 0; // A resident start beside a running TCard leaves its window as it is.
         EnumWindows([](HWND window,LPARAM data)->BOOL{
             const auto* owner=reinterpret_cast<CardOwner*>(data);
             if(GetPropW(window,owner->name.c_str())){
+                if(owner->request==2){PostMessageW(window,WM_CLOSE,0,0);return FALSE;}
                 DWORD pid=0;GetWindowThreadProcessId(window,&pid);AllowSetForegroundWindow(pid);
                 const auto popup=GetLastActivePopup(window);
                 if(popup&&IsWindowVisible(popup))SetForegroundWindow(popup);return FALSE;
             }
             return TRUE;
         },reinterpret_cast<LPARAM>(this));
+        if(request==2)return 0;
         return SetEvent(activation)?0:-1;
     }
 };
@@ -363,7 +374,7 @@ void tcard_apply_defaults(tcard::CardRecord& card)
 
 tcard_fonts::Defaults tcard_resolve_font(const tcard::CardRecord& card)
 {
-    const auto& defaults=tcard_fonts::defaults();
+    const auto& defaults=tcard_fonts::defaults(false,card.markdown);
     return {card.inheritFontFamily?defaults.family:card.fontFamily,card.inheritFontSize?defaults.size:card.fontSize};
 }
 
@@ -417,6 +428,7 @@ bool load_renderer()
     g_set_card_callback = reinterpret_cast<decltype(g_set_card_callback)>(GetProcAddress(g_renderer, "TCardWuiSetCardCommandCallback"));
     g_set_card_save_callback = reinterpret_cast<decltype(g_set_card_save_callback)>(GetProcAddress(g_renderer, "TCardWuiSetCardSaveCallback"));
     g_is_card_editing = reinterpret_cast<decltype(g_is_card_editing)>(GetProcAddress(g_renderer, "TCardWuiIsCardEditing"));
+    g_set_card_tags = reinterpret_cast<decltype(g_set_card_tags)>(GetProcAddress(g_renderer, "TCardWuiSetCardTags"));
     if (!g_execute_card || !g_create || !g_destroy || !g_set_state || !g_show || !g_get_window || !g_set_callback || !g_create_card || !g_destroy_card || !g_set_card_state || !g_set_card_text_state || !g_set_card_asset_root || !g_show_card || !g_get_card_window || !g_get_card_state || !g_get_card_text_state || !g_set_card_callback || !g_set_card_save_callback || !g_is_card_editing) {
         FreeLibrary(g_renderer);
         g_renderer = nullptr;
@@ -495,12 +507,6 @@ std::wstring fold_text(const std::wstring& value)
 bool contains_text(const std::wstring& value, const std::wstring& query)
 {
     return query.empty() || fold_text(value).find(fold_text(query)) != std::wstring::npos;
-}
-
-const ColorChoice* color_choice(int id)
-{
-    for (const auto& choice : kColorChoices) if (choice.id == id) return &choice;
-    return nullptr;
 }
 
 double parse_font_size(const std::wstring& value, double fallback)
@@ -615,6 +621,41 @@ std::wstring card_describe_trash(size_t index)
     return text;
 }
 
+std::wstring card_describe_tags(const std::wstring& id);
+std::vector<std::wstring> card_tile_tags(const std::wstring& id);
+void card_push_tags();
+bool card_tag_fresh(const std::wstring& id);
+struct ChipSpot { RECT box; int index; }; // index: position in the drawn names, or -1 for the "+n" counter
+// Names as small outlined labels on one line; what does not fit is counted in a last "+n". The caller selects the font.
+void card_draw_chips(HDC dc,RECT area,const std::vector<std::wstring>& names,COLORREF ink,bool closable=false,std::vector<ChipSpot>* spots=nullptr)
+{
+    if(spots)spots->clear();
+    if(names.empty()||area.right-area.left<24)return;
+    HPEN pen=CreatePen(PS_SOLID,1,ink);const HGDIOBJ oldPen=SelectObject(dc,pen),oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
+    const COLORREF oldInk=SetTextColor(dc,ink);const int oldMode=SetBkMode(dc,TRANSPARENT);
+    const auto width=[&](const std::wstring& text){SIZE size{};GetTextExtentPoint32W(dc,text.c_str(),static_cast<int>(text.size()),&size);return static_cast<int>(size.cx)+12;};
+    const auto draw=[&](int left,int right,const std::wstring& text,int index){
+        RECT box{left,area.top,right,area.bottom};RoundRect(dc,box.left,box.top,box.right,box.bottom,8,8);
+        RECT label{left+6,area.top,right-5,area.bottom};DrawTextW(dc,text.c_str(),-1,&label,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        if(spots)spots->push_back({box,index});
+    };
+    int x=area.left;
+    for(size_t i=0;i<names.size();++i){
+        const std::wstring label=closable?names[i]+L"  \u00d7":names[i];
+        const bool last=i+1==names.size();const int wanted=width(label);
+        // Room kept for the counter of the labels after this one.
+        const int reserve=last?0:width(L"+"+std::to_wstring(names.size()-i-1))+4;
+        if(x+wanted+reserve<=area.right){draw(x,x+wanted,label,static_cast<int>(i));x+=wanted+4;continue;}
+        size_t hidden=names.size()-i;
+        // The first label is shortened rather than dropped, so a row never shows a bare counter.
+        if(i==0&&area.right-reserve-x>=36){draw(x,area.right-reserve,label,0);x=area.right-reserve+4;--hidden;}
+        if(hidden){const auto more=L"+"+std::to_wstring(hidden);if(x+width(more)<=area.right)draw(x,x+width(more),more,-1);}
+        break;
+    }
+    SetBkMode(dc,oldMode);SetTextColor(dc,oldInk);SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+}
+// Notes marked with Ctrl/Shift+click for an action on several notes; the selected row stays the note that is shown.
+std::set<std::wstring> g_marked;
 void draw_list_item(const DRAWITEMSTRUCT& item)
 {
     if (!item.hDC || item.itemID == static_cast<UINT>(-1) || item.itemID >= g_visible_indices.size()) return;
@@ -641,20 +682,26 @@ void draw_list_item(const DRAWITEMSTRUCT& item)
     RECT excerpt = tile;
     excerpt.left += 12; excerpt.top += 36; excerpt.right -= 12; excerpt.bottom -= 10;
     if(g_trash_mode)excerpt.bottom-=20;
+    const auto tagLine=g_trash_mode?std::wstring():card_describe_tags(card.id);
+    if(!tagLine.empty()){excerpt.bottom=tile.bottom-30;RECT tags=excerpt;tags.top=tile.bottom-27;tags.bottom=tile.bottom-7;
+        SelectObject(item.hDC,g_chip_font?g_chip_font:g_ui_font);
+        card_draw_chips(item.hDC,tags,card_tile_tags(card.id),RGB((GetRValue(ink)*3+GetRValue(paper)*2)/5,(GetGValue(ink)*3+GetGValue(paper)*2)/5,(GetBValue(ink)*3+GetBValue(paper)*2)/5));SelectObject(item.hDC,g_tile_excerpt_font?g_tile_excerpt_font:g_ui_font);}
     const auto& summary=card_excerpt(card);
-    DrawTextW(item.hDC, summary.c_str(), -1, &excerpt, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+    // With a tag line below, only whole lines of the excerpt are drawn.
+    DrawTextW(item.hDC, summary.c_str(), -1, &excerpt, DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | (tagLine.empty() ? 0 : DT_EDITCONTROL));
     if(g_trash_mode){RECT details=excerpt;details.top=tile.bottom-28;details.bottom=tile.bottom-6;
         const auto text=card_describe_trash(g_visible_indices[item.itemID]);DrawTextW(item.hDC,text.c_str(),-1,&details,DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);}
+    if(!g_trash_mode&&g_marked.contains(card.id)){
+        HBRUSH mark=CreateSolidBrush(RGB(0,95,184));FrameRect(item.hDC,&tile,mark);
+        RECT badge{tile.right-22,tile.top+4,tile.right-4,tile.top+22};FillRect(item.hDC,&badge,mark);DeleteObject(mark);
+        SelectObject(item.hDC,g_ui_font);SetTextColor(item.hDC,RGB(255,255,255));DrawTextW(item.hDC,L"\u2713",1,&badge,DT_CENTER|DT_VCENTER|DT_SINGLELINE);SetTextColor(item.hDC,ink);
+    }
     SelectObject(item.hDC, previous);
     if (item.itemState & ODS_SELECTED) {
         HBRUSH accent = CreateSolidBrush(RGB(0, 95, 184));
-        FrameRect(item.hDC, &tile, accent);
+        // The shown note: a solid frame two pixels wide. A note that is only marked has a thin one and its badge.
+        RECT edge = tile; FrameRect(item.hDC, &edge, accent); InflateRect(&edge, -1, -1); FrameRect(item.hDC, &edge, accent);
         DeleteObject(accent);
-    }
-    if (item.itemState & ODS_FOCUS) {
-        RECT focus = tile;
-        InflateRect(&focus, -2, -2);
-        DrawFocusRect(item.hDC, &focus);
     }
 }
 
@@ -662,7 +709,15 @@ bool card_sync_start(HWND owner,const tcard_bridge::Settings& settings,bool star
 bool card_rotate_key(HWND owner,std::wstring& display);
 bool card_join_key(HWND owner,const std::wstring& words,std::wstring& display);
 bool g_source_dialog=false;
+bool card_web_available();
+std::wstring card_web_short();
+void card_show_web(HWND owner);
+void card_show_master(HWND owner);
+std::wstring card_master_short();
 #include "card_preferences.h"
+#include "card_web_settings.h"
+#include "card_master_settings.h"
+#include "card_tag_ui.h"
 
 void fill_list()
 {
@@ -673,9 +728,12 @@ void fill_list()
     g_visible_indices.clear();
     for (size_t i = 0; i < card_list().size(); ++i) {
         const auto& card = card_list()[i];
-        if (!contains_text(card.title, query) && !contains_text(card.source, query)) continue;
+        // The search also finds a note by one of its tag names.
+        if (!contains_text(card.title, query) && !contains_text(card.source, query) && (g_trash_mode || !contains_text(card_describe_tags(card.id), query))) continue;
+        if (!g_trash_mode && !card_match_tags(card.id)) continue;
         g_visible_indices.push_back(i);
     }
+    if(!g_marked.empty()){std::set<std::wstring> kept;if(!g_trash_mode)for(const size_t i:g_visible_indices)if(g_marked.contains(card_list()[i].id))kept.insert(card_list()[i].id);g_marked.swap(kept);}
     std::stable_sort(g_visible_indices.begin(), g_visible_indices.end(), [](size_t a, size_t b) {
         const auto& left = card_list()[a]; const auto& right = card_list()[b];
         if(g_trash_mode)return g_trash_records[a].deletedUtcMs>g_trash_records[b].deletedUtcMs;
@@ -688,7 +746,8 @@ void fill_list()
     for (size_t index : g_visible_indices) SendMessageW(g_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(card_list()[index].title.c_str()));
     if (!g_visible_indices.empty()) {
         size_t selected = 0;
-        for (size_t i = 0; i < g_visible_indices.size(); ++i) if (g_visible_indices[i] == current_index) { selected = i; break; }
+        // Without a previous selection the top row is chosen, not whichever row holds the first stored note.
+        if (current >= 0) for (size_t i = 0; i < g_visible_indices.size(); ++i) if (g_visible_indices[i] == current_index) { selected = i; break; }
         SendMessageW(g_list, LB_SETCURSEL, static_cast<WPARAM>(selected), 0);
     }
     const bool empty = g_visible_indices.empty();
@@ -696,28 +755,29 @@ void fill_list()
         SetWindowTextW(g_empty_state, card_list().empty() ? (g_trash_mode?tcard_text(L"trash.empty_state",L"Trash is empty"):tcard_text(L"empty.no_notes", L"No notes yet")) : tcard_text(L"empty.no_match", L"No matching notes"));
         ShowWindow(g_empty_state, empty ? SW_SHOW : SW_HIDE);
     }
-    if (g_clear_search) ShowWindow(g_clear_search, empty && !query.empty() ? SW_SHOW : SW_HIDE);
+    if (g_clear_search) ShowWindow(g_clear_search, empty && (!query.empty() || (!g_trash_mode && !g_tag_filter.empty())) ? SW_SHOW : SW_HIDE);
     InvalidateRect(g_list, nullptr, FALSE);
+    card_push_tags(); // The list is filled again after every tag change.
 }
 
 void refresh_preview();
 void card_preview_draft(const tcard::CardRecord* draft);
 
 LRESULT selected_index();
-
-void populate_font_families(HWND combo)
+std::wstring window_text(HWND window);
+// Colours the places of the search term in the preview: the find bar's term while it is open, otherwise the list search.
+// fresh: the preview's document was just built again. reveal: go to the first place.
+void card_mark_preview(bool fresh, bool reveal)
 {
-    tcard_fonts::populate(combo,g_main);
+    if (!g_preview || !g_rich_edit) return;
+    if (tcard_find::active(g_main)) tcard_find::refresh(g_main, fresh);
+    else { tcard_find::mark(g_preview, window_text(g_search), true, fresh); if (reveal) tcard_find::step(g_preview, 0); }
+    update_vertical_scroll(g_preview);
 }
-
-void select_text_format(HWND combo, bool markdown)
+void card_open_find()
 {
-    SendMessageW(combo, CB_SETCURSEL, markdown ? 1 : 0, 0);
-}
-
-void select_font_family(HWND combo, const std::wstring& family)
-{
-    tcard_fonts::select(combo,family);
+    if (!g_preview || !g_rich_edit || !IsWindowVisible(g_preview)) return;
+    tcard_find::open(g_main, g_preview, window_text(g_search), true, g_ui_font, tcard_text(L"find.placeholder", L"Find in note"));
 }
 
 std::wstring window_text(HWND window)
@@ -744,143 +804,13 @@ bool card_select_id(const std::wstring& id)
     }
     return false;
 }
-LRESULT card_editor_index()
-{
-    for(size_t i=0;i<g_cards.size();++i)if(g_cards[i].id==g_editor_id)return static_cast<LRESULT>(i);
-    return -1;
-}
-void set_editing(bool editing)
-{
-    if (editing && g_editing) return;
-    const LRESULT selected = selected_index();
-    if (editing && selected < 0) return;
-    if (editing && selected >= 0) {
-        const auto& target = g_cards[static_cast<size_t>(selected)];
-        for (const auto& entry : g_card_windows) {
-            if (entry->id == target.id && entry->handle && IsWindow(g_get_card_window(entry->handle))) {
-                // Keep one editor for this ID: an existing card owns its draft.
-                if(!g_is_card_editing(entry->handle))g_execute_card(entry->handle,1);
-                g_show_card(entry->handle,TRUE);card_focus_window(g_get_card_window(entry->handle));
-                return;
-            }
-        }
-        const auto& card = g_cards[static_cast<size_t>(selected)];
-        const auto font=tcard_resolve_font(card);
-        SetWindowTextW(g_title_editor, card.title.c_str());
-        g_editor_markdown=card.markdown;
-        tcard_edit::set_assets(g_source_editor,tcard::CardDirectory(g_file_path,card.id));
-        tcard_rich_edit::detach(g_source_editor);
-        SetWindowTextW(g_source_editor,L"");
-        SendMessageW(g_source_editor,EM_SETTEXTMODE,(card.markdown?TM_PLAINTEXT:TM_RICHTEXT)|TM_MULTILEVELUNDO,0);
-        if(card.markdown)SetWindowTextW(g_source_editor,card.source.c_str());
-        else if(!tcard_rich_edit::load(g_source_editor,card.richHtml?tcard_rich::parse(card.source):tcard_rich::plain(card.source),
-          font.size,font.family,parse_color(card.color),RGB(37,37,37),true,tcard::CardDirectory(g_file_path,card.id))){
-            MessageBoxW(g_main,tcard_text(L"status.load_failed",L"Could not load; the stored note was kept."),L"TCard",MB_OK|MB_ICONERROR);return;
-        }
-        SendMessageW(g_source_editor, EM_SETBKGNDCOLOR, 0, parse_color(card.color));
-        select_font_family(g_font_family_editor, font.family.empty() ? L"Segoe UI" : font.family);
-        tcard_fonts::inheritance(g_font_family_editor,false,card.inheritFontFamily);
-        tcard_fonts::select_size(g_font_size_editor,font.size,card.inheritFontSize);
-        select_text_format(g_markdown, card.markdown);
-        update_vertical_scroll(g_source_editor);
-    }
-    if(!editing){tcard_media::cancel(g_source_editor);tcard_tools::preview_images(g_preview,nullptr);}
-    g_editing = editing;g_editor_preview=false;
-    g_editor_id=editing?g_cards[static_cast<size_t>(selected)].id:L"";
-    SetWindowTextW(GetDlgItem(g_main,kEditorToolFirst+11),tcard_text(L"button.preview",L"Preview"));
-    g_appearance_open = false;
-    SetWindowTextW(GetDlgItem(g_main, kAppearance), tcard_text(L"button.appearance", L"Appearance"));
-    for (int id : {1030, 1031, 1032, 1033}) ShowWindow(GetDlgItem(g_main, id), SW_HIDE);
-    EnableWindow(g_view_button,!editing);
-    EnableWindow(g_list, TRUE);
-    EnableWindow(g_search, !editing);
-    EnableWindow(GetDlgItem(g_main, kNew), !editing);
-    EnableWindow(GetDlgItem(g_main, kDelete), !editing);
-    ShowWindow(GetDlgItem(g_main, kOpen), editing ? SW_HIDE : SW_SHOW);
-    ShowWindow(g_preview, editing ? SW_HIDE : SW_SHOW);
-    ShowWindow(g_detail_title, editing ? SW_HIDE : SW_SHOW);
-    ShowWindow(g_title_editor, editing ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_source_editor, editing ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(g_main, kEdit), editing ? SW_HIDE : SW_SHOW);
-    ShowWindow(GetDlgItem(g_main, kSave), editing ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(g_main, kCancel), editing ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(g_main, kAppearance), editing ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_font_family_editor, SW_HIDE);
-    ShowWindow(g_font_size_editor, SW_HIDE);
-    ShowWindow(g_markdown, SW_HIDE);
-    for (const auto& choice : kColorChoices) ShowWindow(GetDlgItem(g_main, choice.id), SW_HIDE);
-    ShowWindow(g_title_line, SW_SHOW);
-    if (editing) SetFocus(g_source_editor);
-    RECT client{};
-    GetClientRect(g_main, &client);
-    SendMessageW(g_main, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
-    if (!editing) refresh_preview();
-}
-
-bool save_edit(const std::wstring& nextId={})
-{
-    const LRESULT selected = card_editor_index();
-    if (!g_editing || selected < 0 || g_editor_saving) return false;
-    const auto* state=tcard_rich_edit::state(g_source_editor);
-    if(tcard_edit::composing(g_source_editor)||tcard_edit::composing(g_title_editor)||
-       !IsWindowEnabled(g_source_editor)||(state&&state->pasteJob)){SetFocus(g_source_editor);return false;}
-    g_editor_saving=true;struct Saving{~Saving(){g_editor_saving=false;}} saving;
-    double validatedSize = 0;
-    if (!tcard_fonts::read_size(g_font_size_editor, validatedSize)) {
-        if (!g_appearance_open) SendMessageW(g_main, WM_COMMAND, kAppearance, 0);
-        MessageBoxW(g_main, tcard_text(L"message.font_size", L"Enter a font size from 8 to 48."), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_OK | MB_ICONWARNING);
-        SetFocus(g_font_size_editor);
-        SendMessageW(g_font_size_editor, EM_SETSEL, 0, -1);
-        return false;
-    }
-    auto& card = g_cards[static_cast<size_t>(selected)];
-    const auto previous = card;
-    card.color = color_hex(g_preview_color);
-    const std::wstring title = window_text(g_title_editor);
-    card.title = title.empty() ? tcard_text(L"status.untitled_card", L"Untitled card") : title;
-    bool readable=true;
-    const auto document=g_editor_markdown?tcard_rich::Document{}:tcard_rich_edit::document(g_source_editor,false,&readable);
-    if(!readable){card=previous;MessageBoxW(g_main,tcard_text(L"message.save_failed",L"Could not read the draft; it remains open."),L"TCard",MB_OK|MB_ICONERROR);return false;}
-    const bool requestedMarkdown=SendMessageW(g_markdown,CB_GETCURSEL,0,0)==1;
-    if(requestedMarkdown&&!g_editor_markdown&&MessageBoxW(g_main,tcard_text(L"message.convert_markdown",L"Switch to Markdown? Text formatting will become plain text."),L"TCard",MB_OKCANCEL|MB_ICONQUESTION)!=IDOK){
-        card=previous;select_text_format(g_markdown,g_editor_markdown);return false;
-    }
-    if(requestedMarkdown)card.source=g_editor_markdown?window_text(g_source_editor):tcard_rich::text(document);
-    else card.source=tcard_rich::serialize(g_editor_markdown?tcard_rich::plain(window_text(g_source_editor)):document);
-    const std::wstring family = tcard_fonts::resolved_family(g_font_family_editor);
-    card.fontFamily = family.empty() ? L"Segoe UI" : family;
-    card.fontSize = validatedSize;
-    card.inheritFontFamily=tcard_fonts::inherited(g_font_family_editor);
-    card.inheritFontSize=tcard_fonts::inherited(g_font_size_editor);
-    card.markdown = requestedMarkdown;
-    card.richHtml = !requestedMarkdown;
-    std::vector<tcard::CardRecord> changed{card};
-    if (!card_save_records(changed)) {
-        card = previous;
-        MessageBoxW(g_main, tcard_text(L"message.save_failed", L"Save failed; the draft remains open."), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_OK | MB_ICONERROR);
-        return false;
-    }
-    card=changed[0];
-    const auto shown=nextId.empty()?g_editor_id:nextId;
-    fill_list();card_select_id(shown);
-    set_editing(false);
-    PostMessageW(g_main,WM_TIMER,kSyncTimer,0);
-    return true;
-}
-
 bool card_select_note()
 {
-    if(!g_editing){refresh_preview();return true;}
-    const auto selected=card_view_index();
-    if(selected<0||g_editor_saving){card_select_id(g_editor_id);return false;}
-    const auto next=g_cards[static_cast<size_t>(selected)].id;
-    if(next==g_editor_id)return true;
-    // Restore the draft owner before validation or any nested modal message loop.
-    card_select_id(g_editor_id);
-    return save_edit(next);
+    refresh_preview();return true;
 }
 
 void refresh_preview(){card_preview_draft(nullptr);}
+void card_note_chosen(){const auto chosen=selected_index();if(chosen>=0)card_remember_note(g_cards[static_cast<size_t>(chosen)].id);}
 // Timer refreshes run every second on the UI thread. Never wait there for sync/storage owners,
 // which a startup export or receive can hold for seconds; keep the last resolved root instead.
 std::wstring card_asset_root(const std::wstring& id)
@@ -893,19 +823,47 @@ std::wstring card_asset_root(const std::wstring& id)
     return directory;
 }
 
+// The search field says what it searches while it is empty (these window classes have no cue banner of their own).
+LRESULT CALLBACK card_search_cue(HWND hwnd,UINT message,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR)
+{
+    if(message==WM_NCDESTROY)RemoveWindowSubclass(hwnd,card_search_cue,id);
+    const auto result=DefSubclassProc(hwnd,message,wp,lp);
+    if((message==WM_PAINT||message==WM_PRINTCLIENT)&&!GetWindowTextLengthW(hwnd)){
+        HDC dc=message==WM_PAINT?GetDC(hwnd):reinterpret_cast<HDC>(wp);
+        if(dc){
+            RECT rect{};SendMessageW(hwnd,EM_GETRECT,0,reinterpret_cast<LPARAM>(&rect));
+            const auto font=SelectObject(dc,g_tile_excerpt_font?g_tile_excerpt_font:g_ui_font);const auto color=SetTextColor(dc,RGB(140,140,140));const auto mode=SetBkMode(dc,TRANSPARENT);
+            DrawTextW(dc,g_trash_mode?tcard_text(L"search.trash",L"Search the trash"):tcard_text(L"search.placeholder",L"Search notes"),-1,&rect,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+            SetBkMode(dc,mode);SetTextColor(dc,color);SelectObject(dc,font);if(message==WM_PAINT)ReleaseDC(hwnd,dc);
+        }
+    }
+    return result;
+}
+// When the shown note was last changed and when it was made: one small line under its title.
+void card_show_dates(const tcard::CardRecord& card)
+{
+    const auto stamp=[](const FILETIME& utc){SYSTEMTIME date{};wchar_t text[32]{};
+        if((utc.dwLowDateTime||utc.dwHighDateTime)&&tcard_ui::convert_time(utc,date))StringCchPrintfW(text,ARRAYSIZE(text),L"%04u/%02u/%02u %02u:%02u",date.wYear,date.wMonth,date.wDay,date.wHour,date.wMinute);
+        return std::wstring(text);};
+    const auto updated=stamp(card.updatedUtc),created=stamp(card.createdUtc);std::wstring line;
+    if(!updated.empty())line=std::wstring(tcard_text(L"detail.updated",L"Updated"))+L" "+updated;
+    if(!created.empty()){if(!line.empty())line+=L"    ";line+=std::wstring(tcard_text(L"detail.created",L"Created"))+L" "+created;}
+    if(window_text(g_detail_dates)!=line)SetWindowTextW(g_detail_dates,line.c_str());
+}
 void card_preview_draft(const tcard::CardRecord* draft)
 {
-    if (g_editing&&!draft) return;
     const LRESULT selected = card_view_index();
     if (selected < 0 || static_cast<size_t>(selected) >= card_list().size()) {
-        SetWindowTextW(g_detail_title, L"");SetWindowTextW(g_trash_info,L"");
+        SetWindowTextW(g_detail_title, L"");SetWindowTextW(g_trash_info,L"");SetWindowTextW(g_detail_dates,L"");
         for (int id : {kEdit, kOpen, kDelete}) EnableWindow(GetDlgItem(g_main, id), FALSE);
         SetWindowTextW(g_preview, tcard_text(L"status.select_card", L"Select a card"));
+        tcard_find::mark(g_preview, L"", true, true); tcard_find::refresh(g_main, true);
         if(g_trash_mode)EnableWindow(GetDlgItem(g_main,kDelete),FALSE);
         return;
     }
     for (int id : {kEdit, kOpen, kDelete}) EnableWindow(GetDlgItem(g_main, id), TRUE);
     const auto& card = draft?*draft:card_list()[static_cast<size_t>(selected)];
+    card_show_dates(card);
     if(g_trash_mode){
         const auto index=static_cast<size_t>(selected);const auto text=card_describe_trash(index);if(window_text(g_trash_info)!=text)SetWindowTextW(g_trash_info,text.c_str());
         const bool readable=g_trash_records[index].readable;
@@ -925,7 +883,9 @@ void card_preview_draft(const tcard::CardRecord* draft)
     const auto assetRoot = g_trash_mode?g_trash_records[static_cast<size_t>(selected)].directory:card_asset_root(card.id);
     const bool textChanged = previousText != rendered || previousAssetRoot != assetRoot || (!card.richHtml&&!tcard_md::matches(g_preview, rendered))||previousRich!=card.richHtml;
     const bool titleChanged = previousTitle != card.title;
-    if (!colorChanged && !fontChanged && !textChanged && !titleChanged && previousMarkdown == card.markdown) return;
+    static std::wstring previousQuery; const auto query = window_text(g_search); const bool queryChanged = query != previousQuery; previousQuery = query;
+    // Only the search term changed: the shown document stays, its colours are redone.
+    if (!colorChanged && !fontChanged && !textChanged && !titleChanged && previousMarkdown == card.markdown) { if (queryChanged) card_mark_preview(false, true); return; }
     if (previewColor != g_preview_color || !g_preview_brush) {
         if (g_preview_brush) DeleteObject(g_preview_brush);
         g_preview_color = previewColor;
@@ -934,6 +894,11 @@ void card_preview_draft(const tcard::CardRecord* draft)
     CHARRANGE selection{};POINT scroll{};
     SendMessageW(g_preview,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));
     SendMessageW(g_preview,EM_GETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));
+    // Position and selection belong to one note: a refresh of the same note keeps them, another note starts at its top.
+    // Otherwise a short or new note shown after a long one appears scrolled past its end, as if empty.
+    static std::wstring previousNote;const auto shownNote=(g_trash_mode?L"t:":L"n:")+card.id;
+    const bool noteChanged=shownNote!=previousNote;
+    if(noteChanged){previousNote=shownNote;selection={};scroll={};}
     const bool redraw=(GetWindowLongPtrW(g_preview,GWL_STYLE)&WS_VISIBLE)!=0;
     if(redraw)SendMessageW(g_preview,WM_SETREDRAW,FALSE,0);
     if (g_rich_edit && g_preview) SendMessageW(g_preview, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(g_preview_color));
@@ -949,6 +914,7 @@ void card_preview_draft(const tcard::CardRecord* draft)
     }
     SendMessageW(g_preview,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&selection));
     SendMessageW(g_preview,EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&scroll));
+    card_mark_preview(true,noteChanged||queryChanged);
     update_vertical_scroll(g_preview);
     if(redraw){SendMessageW(g_preview,WM_SETREDRAW,TRUE,0);RedrawWindow(g_preview,nullptr,nullptr,RDW_INVALIDATE|RDW_FRAME);}
     if (colorChanged) RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -961,7 +927,6 @@ void card_preview_draft(const tcard::CardRecord* draft)
 
 void card_set_view(bool trash)
 {
-    if(g_editing)return;
     const bool changed=g_trash_mode!=trash;
     if(changed){
         const auto index=card_view_index();
@@ -979,12 +944,12 @@ void card_set_view(bool trash)
         SetWindowTextW(g_search,g_view_queries[trash?1:0].c_str());
     }
     SetWindowTextW(g_view_button,trash?tcard_text(L"trash.back",L"Notes"):tcard_text(L"trash.tab",L"Trash"));
-    SetWindowTextW(GetDlgItem(g_main,kHeading),trash?tcard_text(L"trash.tab",L"Trash"):tcard_text(L"sidebar.heading",L"Notes"));
+    InvalidateRect(g_search,nullptr,TRUE);
     InvalidateRect(g_view_button,nullptr,FALSE);
-    SetWindowTextW(GetDlgItem(g_main,kOpen),trash?tcard_text(L"trash.restore",L"Restore"):tcard_text(L"button.open",L"Pop out"));
-    SetWindowTextW(GetDlgItem(g_main,kEdit),trash?tcard_text(L"trash.remove",L"Delete permanently"):tcard_text(L"button.edit",L"Edit"));
+    SetWindowTextW(GetDlgItem(g_main,kOpen),trash?tcard_text(L"trash.restore",L"Restore"):kOpenGlyph);
+    SetWindowTextW(GetDlgItem(g_main,kEdit),tcard_text(L"trash.remove",L"Delete permanently"));ShowWindow(GetDlgItem(g_main,kEdit),trash?SW_SHOW:SW_HIDE);
     SetWindowTextW(GetDlgItem(g_main,kDelete),tcard_text(L"button.delete",L"Delete"));
-    ShowWindow(g_trash_info,trash?SW_SHOW:SW_HIDE);EnableWindow(GetDlgItem(g_main,kSortField),!trash);
+    ShowWindow(g_trash_info,trash?SW_SHOW:SW_HIDE);EnableWindow(GetDlgItem(g_main,kSortField),!trash);EnableWindow(GetDlgItem(g_main,kTagFilter),!trash);
     fill_list();
     if(changed){
         const auto& id=g_view_ids[trash?1:0];
@@ -1024,17 +989,26 @@ void card_remove_trash(bool all)
 
 bool delete_card_id(const std::wstring& id)
 {
-    if (g_editing || id.empty()) return false;
+    if (id.empty()) return false;
     const auto card = std::find_if(g_cards.begin(), g_cards.end(), [&](const auto& value) { return value.id == id; });
     if (card == g_cards.end()) return false;
     std::wstring prompt = tcard_lang::text(L"message.delete_prompt", L"Delete '%s'?");
     const size_t marker = prompt.find(L"%s");
     if (marker != std::wstring::npos) prompt.replace(marker, 2, card->title.empty() ? tcard_text(L"status.untitled_card", L"Untitled card") : card->title);
     if (MessageBoxW(g_main, prompt.c_str(), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
-    if (!tcard::DeleteCard(g_file_path, id)) {
+    if (!card_remove_note(std::wstring(id))) {
         MessageBoxW(g_main, tcard_text(L"message.delete_failed", L"Delete failed; the note was kept."), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_OK | MB_ICONERROR);
         return false;
     }
+    return true;
+}
+
+// Moves a note to the trash and closes its window. No question and no message: the caller owns both.
+// The id is taken by value because callers pass the id of the record that is erased here.
+bool card_remove_note(std::wstring id)
+{
+    const auto card = std::find_if(g_cards.begin(), g_cards.end(), [&](const auto& value) { return value.id == id; });
+    if (card == g_cards.end() || !tcard::DeleteCard(g_file_path, id)) return false;
     for (auto it = g_card_windows.begin(); it != g_card_windows.end(); ++it) {
         if ((*it)->id == id) {
             if ((*it)->handle && g_destroy_card) g_destroy_card((*it)->handle);
@@ -1047,6 +1021,26 @@ bool delete_card_id(const std::wstring& id)
     refresh_preview();
     return true;
 }
+// Several notes to the trash with one refresh of the list at the end. Returns how many were moved.
+size_t card_remove_notes(const std::vector<std::wstring>& ids)
+{
+    size_t moved = 0;
+    for (const auto& id : ids) {
+        const auto card = std::find_if(g_cards.begin(), g_cards.end(), [&](const auto& value) { return value.id == id; });
+        if (card == g_cards.end() || !tcard::DeleteCard(g_file_path, id)) continue;
+        for (auto it = g_card_windows.begin(); it != g_card_windows.end(); ++it) {
+            if ((*it)->id == id) {
+                if ((*it)->handle && g_destroy_card) g_destroy_card((*it)->handle);
+                g_card_windows.erase(it);
+                break;
+            }
+        }
+        g_cards.erase(card); ++moved;
+    }
+    fill_list();
+    refresh_preview();
+    return moved;
+}
 
 void delete_selected()
 {
@@ -1055,6 +1049,13 @@ void delete_selected()
         delete_card_id(g_cards[static_cast<size_t>(selected)].id);
 }
 
+std::wstring card_describe_tags(const std::wstring& id);
+// Every open note window shows the tags its note has now.
+void card_push_tags()
+{
+    if (!g_set_card_tags) return;
+    for (const auto& entry : g_card_windows) if (entry->handle) g_set_card_tags(entry->handle, card_describe_tags(entry->id).c_str());
+}
 void apply_card_state(CardWindow* entry, const tcard::CardRecord& card)
 {
     const auto font=tcard_resolve_font(card);
@@ -1083,6 +1084,7 @@ void apply_card_state(CardWindow* entry, const tcard::CardRecord& card)
     const auto assetRoot = card_asset_root(card.id);
     if (g_set_card_asset_root) g_set_card_asset_root(entry->handle, assetRoot.c_str(), static_cast<DWORD>(assetRoot.size()));
     g_set_card_text_state(entry->handle, &state);
+    if (g_set_card_tags) g_set_card_tags(entry->handle, card_describe_tags(card.id).c_str());
 }
 
 bool card_is_moving()
@@ -1131,40 +1133,12 @@ LRESULT CALLBACK card_size_proc(HWND hwnd, UINT message, WPARAM w, LPARAM l, UIN
     return DefSubclassProc(hwnd, message, w, l);
 }
 
-void card_editor_tools(int height,int contentX)
-{
-    const auto ids=tcard_tools::items(g_editor_markdown,g_editor_preview);
-    int x=contentX;const bool visible=g_editing&&!g_appearance_open;
-    for(int i=0;i<tcard_tools::count;++i){const bool shown=visible&&std::find(ids.begin(),ids.end(),i)!=ids.end();
-        const HWND button=GetDlgItem(g_main,kEditorToolFirst+i);
-        if(((GetWindowLongPtrW(button,GWL_STYLE)&WS_VISIBLE)!=0)!=shown)ShowWindow(button,shown?SW_SHOWNA:SW_HIDE);
-    }
-    if(visible)for(const int i:ids){const int w=tcard_tools::width(GetDlgItem(g_main,kEditorToolFirst+i),i);
-        MoveWindow(GetDlgItem(g_main,kEditorToolFirst+i),x,height-38,w,30,TRUE);x+=w;}
-}
-void card_editor_command(int tool)
-{
-    if(!g_editing||g_appearance_open||tcard_media::busy(g_source_editor))return;
-    if(tool==11&&g_editor_markdown){
-        g_editor_preview=!g_editor_preview;
-        if(g_editor_preview){const auto index=card_editor_index();if(index<0)return;auto draft=g_cards[static_cast<size_t>(index)];
-            draft.source=window_text(g_source_editor);draft.title=window_text(g_title_editor);draft.live=false;card_preview_draft(&draft);tcard_tools::preview_images(g_preview,g_source_editor);}
-        ShowWindow(g_source_editor,g_editor_preview?SW_HIDE:SW_SHOW);ShowWindow(g_preview,g_editor_preview?SW_SHOW:SW_HIDE);
-        SetWindowTextW(GetDlgItem(g_main,kEditorToolFirst+11),tcard_text(g_editor_preview?L"button.edit":L"button.preview",g_editor_preview?L"Edit":L"Preview"));
-        RECT area{};GetClientRect(g_main,&area);SendMessageW(g_main,WM_SIZE,0,MAKELPARAM(area.right,area.bottom));SetFocus(g_editor_preview?g_preview:g_source_editor);return;
-    }
-    if(g_editor_preview)return;
-    const auto* rich=tcard_rich_edit::state(g_source_editor);
-    tcard_tools::Context context{g_main,g_source_editor,kEditorToolFirst,g_editor_markdown,g_editor_menu_open,rich?rich->family:L"Segoe UI",{RGB(37,37,37)},[]{update_vertical_scroll(g_source_editor);}};
-    tcard_tools::run(&context,tool);
-}
-
 void open_selected()
 {
-    if (g_editing) return;
     const LRESULT selected = selected_index();
     if (selected < 0 || !load_renderer()) return;
     auto& card = g_cards[static_cast<size_t>(selected)];
+    card_remember_note(card.id);
     CardWindow* entry = nullptr;
     for (auto& candidate : g_card_windows) if (candidate->id == card.id && candidate->handle && IsWindow(g_get_card_window(candidate->handle))) { entry = candidate.get(); break; }
     if(entry){
@@ -1219,40 +1193,7 @@ void update_open_card()
         if(!g_is_card_editing(entry->handle))apply_card_state(entry.get(), *card);
         ++it;
     }
-    if (g_main && !IsWindowVisible(g_main) && g_card_windows.empty()) DestroyWindow(g_main);
-}
-
-void choose_color(COLORREF color)
-{
-    const LRESULT selected = selected_index();
-    if (selected < 0 || static_cast<size_t>(selected) >= g_cards.size()) return;
-    if (g_editing) {
-        if (g_preview_brush) DeleteObject(g_preview_brush);
-        g_preview_color = color;
-        g_preview_brush = CreateSolidBrush(color);
-        SendMessageW(g_source_editor, EM_SETBKGNDCOLOR, 0, color);
-        RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-        return;
-    }
-    auto& card = g_cards[static_cast<size_t>(selected)];
-    const std::wstring previous = card.color;
-    card.color = color_hex(color);
-    if (!card_save_records(g_cards)) {
-        card.color = previous;
-        MessageBoxW(g_main, tcard_text(L"message.color_failed", L"The color change could not be saved."), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_OK | MB_ICONERROR);
-        return;
-    }
-    fill_list();
-    if (g_editing) {
-        if (g_preview_brush) DeleteObject(g_preview_brush);
-        g_preview_color = color;
-        g_preview_brush = CreateSolidBrush(g_preview_color);
-        if (g_rich_edit && g_preview) SendMessageW(g_preview, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(g_preview_color));
-        RedrawWindow(g_main, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-    } else {
-        refresh_preview();
-    }
-    update_open_card();
+    if (!g_agent && g_main && !IsWindowVisible(g_main) && g_card_windows.empty()) DestroyWindow(g_main);
 }
 
 struct ClipUndo { tcard::CardRecord previous; bool created = false; };
@@ -1268,6 +1209,16 @@ struct ClipJob {
     std::thread worker;
 };
 std::shared_ptr<ClipJob> g_clip_job;
+
+// Copies from the read-only list preview: 0 the selection, 1 the note text, 2 the title and the note text.
+// A formatted note keeps its formatting; other notes are copied as the text shown.
+void card_copy_preview(int what)
+{
+    const auto title=window_text(g_detail_title);
+    if(tcard_rich_edit::state(g_preview)){tcard_rich_edit::copy(g_preview,what!=0,false,what==2?title:std::wstring());return;}
+    if(what==0){SendMessageW(g_preview,WM_COPY,0,0);return;}
+    tcard_rich_edit::copy_text(g_preview,(what==2&&!title.empty()?title+L"\r\n":std::wstring())+window_text(g_preview));
+}
 
 void clip_menu(HMENU menu, bool target)
 {
@@ -1311,10 +1262,6 @@ void import_clip(UINT command, const std::wstring& targetId, const tcard_clip::C
 {
     if (g_clip_job) {
         MessageBoxW(g_main, tcard_text(L"clip.busy", L"Images are being downloaded. Please wait before importing again."), L"TCard", MB_OK); return;
-    }
-    if (g_editing) {
-        MessageBoxW(g_main, tcard_text(L"clip.finish", L"Save or cancel the current edit first."), L"TCard", MB_OK);
-        return;
     }
     for (const auto& entry : g_card_windows) {
         if (entry->id == targetId && card_window_live(entry.get()) && g_is_card_editing(entry->handle)) {
@@ -1429,7 +1376,7 @@ void import_clip(UINT command, const std::wstring& targetId, const tcard_clip::C
 bool card_is_busy()
 {
     if(g_trash_task&&g_trash_task->done.load())g_trash_task.reset();
-    if(g_storage_locked||g_source_dialog||g_editing||g_appearance_open||g_clip_job||g_trash_task||card_is_moving())return true;
+    if(g_storage_locked||g_source_dialog||g_clip_job||g_trash_task||card_is_moving())return true;
     for(const auto& entry:g_card_windows){const HWND window=entry->handle&&g_get_card_window?g_get_card_window(entry->handle):nullptr;
         if(entry->sizing||(window&&!IsWindowEnabled(window))||(entry->handle&&g_is_card_editing&&g_is_card_editing(entry->handle)))return true;
     }return false;
@@ -1479,7 +1426,7 @@ bool card_rotate_key(HWND owner,std::wstring& display)
     g_storage_locked=encrypted&&!g_sync_client.Recover();
     if(okay&&encrypted){std::vector<tcard::CardRecord> loaded;
         if(!tcard::LoadCardSnapshot(g_file_path,loaded)){g_storage_locked=true;g_sync_client.status=L"sync.storage_failed";return false;}
-        g_cards=std::move(loaded);fill_list();refresh_preview();update_open_card();
+        g_cards=std::move(loaded);card_settle_tags();fill_list();refresh_preview();update_open_card();
     }
     return okay;
 }
@@ -1510,6 +1457,8 @@ bool card_join_key(HWND owner,const std::wstring& words,std::wstring& display)
     if(okay&&!g_storage_locked){std::vector<tcard::CardRecord> loaded;
         if(!tcard::LoadCardSnapshot(g_file_path,loaded)){g_storage_locked=true;g_sync_client.status=L"sync.storage_failed";return false;}
         g_cards=std::move(loaded);
+        if(choice==IDNO){card_reset_tags();SetWindowTextW(GetDlgItem(g_main,kTagFilter),card_label_tags().c_str());}
+        card_settle_tags();
         if(choice==IDNO){g_clip_undo.clear();if(!card_load_trash()){g_storage_locked=true;g_sync_client.status=L"sync.storage_failed";return false;}for(auto it=g_card_windows.begin();it!=g_card_windows.end();){
             if(std::none_of(g_cards.begin(),g_cards.end(),[&](const auto& card){return card.id==(*it)->id;})){if((*it)->handle)g_destroy_card((*it)->handle);it=g_card_windows.erase(it);}else ++it;
         }}
@@ -1524,12 +1473,14 @@ bool card_sync_start(HWND owner,const tcard_bridge::Settings& settings,bool star
     if(!settings.enabled||!g_sync_client.Available())return g_sync_client.Start(settings);
     if(deferred){g_sync_client.status=L"sync.storage_deferred";return false;}
     auto busy=[](){
-        if(g_editing||g_clip_job)return true;
+        if(g_clip_job)return true;
         for(const auto& entry:g_card_windows)if(entry->handle&&g_is_card_editing&&g_is_card_editing(entry->handle))return true;
         return false;
     };
     if(busy()){MessageBoxW(owner,tcard_text(L"sync.storage_busy",L"Finish editing and image imports before starting synchronization."),L"TCard",MB_OK|MB_ICONINFORMATION);return false;}
     if(!g_sync_client.Stop())return false;
+    // An unopenable key control is not an unencrypted store: never offer first-time encryption for it.
+    if(tcard_storage::Orphaned(g_file_path)||tcard_storage::Orphaned(g_sync_client.Profile())){g_storage_locked=true;g_sync_client.status=L"sync.storage_failed";return false;}
     if(!g_sync_client.Encrypted()){
         if(MessageBoxW(owner,tcard_text(L"sync.storage_confirm",L"Encrypt this device's saved notes, history, images and private synchronization copies with the existing sync key before connecting? Interrupted encryption will resume. Choose No to keep synchronization paused for this launch."),
             L"TCard",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES){deferred=true;g_sync_client.status=L"sync.storage_deferred";return false;}
@@ -1542,14 +1493,14 @@ bool card_sync_start(HWND owner,const tcard_bridge::Settings& settings,bool star
     if(startup)return true;
     std::vector<tcard::CardRecord> loaded;
     if(!tcard::LoadCardSnapshot(g_file_path,loaded)){g_sync_client.status=L"sync.storage_failed";return false;}
-    g_cards=std::move(loaded);fill_list();refresh_preview();update_open_card();
+    g_cards=std::move(loaded);card_settle_tags();fill_list();refresh_preview();update_open_card();
     return g_sync_client.Start(settings);
 }
 
 void card_sync_poll(HWND hwnd)
 {
-    if(!IsWindowEnabled(hwnd)||g_appearance_open||g_clip_job)return;
-    bool blocked=g_editing;
+    if(!IsWindowEnabled(hwnd)||g_clip_job)return;
+    bool blocked=false;
     for(const auto& entry:g_card_windows){
         const HWND card=entry->handle&&g_get_card_window?g_get_card_window(entry->handle):nullptr;
         if(card&&!IsWindowEnabled(card))return;
@@ -1557,11 +1508,13 @@ void card_sync_poll(HWND hwnd)
     }
     try{
         if(!g_sync_client.Ready())return;
+        card_exchange_tags();
         const bool published=g_sync_client.SendAsync(g_file_path);
         SetTimer(hwnd,kSyncTimer,(g_sync_client.Sending()||g_sync_client.Receiving())?100:3000,nullptr);
         if(!published&&!g_sync_client.Receiving())return;
         std::vector<tcard::CardRecord> previous;
         if(g_sync_client.Receive(g_file_path,blocked,g_cards,&previous)){
+            card_settle_tags();
             if(g_trash_mode)card_load_trash();
             for(const auto& old:previous){
                 const auto current=std::find_if(g_cards.begin(),g_cards.end(),[&](const auto& value){return value.id==old.id;});
@@ -1586,47 +1539,102 @@ void card_sync_poll(HWND hwnd)
     }catch(...){g_sync_client.status=L"sync.failed";}
 }
 
+// Browser edits (card_web_settings.h) are applied like a save made in this window.
+bool card_web_busy()
+{
+    if(!IsWindowEnabled(g_main)||g_clip_job||card_is_moving())return true;
+    for(const auto& entry:g_card_windows){const HWND card=entry->handle&&g_get_card_window?g_get_card_window(entry->handle):nullptr;if(card&&!IsWindowEnabled(card))return true;}
+    return false;
+}
+// The note is open in an editor here: its draft would overwrite a browser save, so the browser waits.
+bool card_web_held(const std::wstring& id)
+{
+    for(const auto& entry:g_card_windows)if(entry->id==id&&entry->handle&&g_is_card_editing&&g_is_card_editing(entry->handle))return true;
+    return false;
+}
+// The note whose row stays selected across a list rebuild; read before g_cards changes.
+std::wstring card_web_keep()
+{
+    const auto selected=selected_index();return selected>=0?g_cards[static_cast<size_t>(selected)].id:std::wstring{};
+}
+void card_web_refresh(const std::wstring& keep,const std::wstring& id)
+{
+    g_clip_undo.erase(id);
+    const auto current=std::find_if(g_cards.begin(),g_cards.end(),[&](const auto& value){return value.id==id;});
+    if(current!=g_cards.end())for(const auto& entry:g_card_windows)
+        if(entry->id==id&&entry->handle&&!(g_is_card_editing&&g_is_card_editing(entry->handle)))apply_card_state(entry.get(),*current);
+    fill_list();
+    if(!g_trash_mode&&!keep.empty())card_select_id(keep);
+    refresh_preview();
+    // Hand the change to synchronization exactly as a local save does.
+    PostMessageW(g_main,WM_TIMER,kSyncTimer,0);
+}
+// The same after a change to several notes at once: one list rebuild for all of them.
+void card_bulk_refresh(const std::wstring& keep,const std::vector<std::wstring>& ids)
+{
+    for(const auto& id:ids){
+        g_clip_undo.erase(id);
+        const auto current=std::find_if(g_cards.begin(),g_cards.end(),[&](const auto& value){return value.id==id;});
+        if(current!=g_cards.end())for(const auto& entry:g_card_windows)
+            if(entry->id==id&&entry->handle&&!(g_is_card_editing&&g_is_card_editing(entry->handle)))apply_card_state(entry.get(),*current);
+    }
+    fill_list();
+    if(!g_trash_mode&&!keep.empty())card_select_id(keep);
+    refresh_preview();
+    PostMessageW(g_main,WM_TIMER,kSyncTimer,0);
+}
+
+// A ballot box clicked in a shown note: that one place of the source is switched and saved like any text edit.
+// A note open in an editor keeps its draft and is left alone.
+void card_toggle_box(const std::wstring& id,size_t offset)
+{
+    if(g_storage_locked||id.empty()||card_web_held(id))return;
+    const auto found=std::find_if(g_cards.begin(),g_cards.end(),[&](const auto& value){return value.id==id;});
+    if(found==g_cards.end()||!found->markdown||found->richHtml)return;
+    auto card=*found;if(!tcard_md::toggle(card.source,offset))return;
+    const auto keep=g_trash_mode?std::wstring{}:card_web_keep();std::vector<tcard::CardRecord> batch{card};
+    if(!card_save_records(batch)){MessageBoxW(g_main,tcard_text(L"message.save_failed",L"Could not save the note."),L"TCard",MB_OK|MB_ICONERROR);return;}
+    for(auto& current:g_cards)if(current.id==id){current=batch[0];break;}
+    card_web_refresh(keep,id);
+}
+void card_toggle_preview(size_t offset)
+{
+    if(g_trash_mode)return;
+    const auto selected=selected_index();const auto* shown=tcard_md::view(g_preview);
+    if(selected<0||!shown||!shown->valid||!shown->enabled)return;
+    auto probe=g_cards[static_cast<size_t>(selected)].source;
+    if(tcard_md::toggle_source(probe,shown->source,offset))card_toggle_box(g_cards[static_cast<size_t>(selected)].id,offset);
+}
+
 void refresh_language_ui(HWND hwnd)
 {
     SetWindowTextW(hwnd, tcard_text(L"app.title", L"TCard"));
-    SetWindowTextW(GetDlgItem(hwnd, kHeading), g_trash_mode?tcard_text(L"trash.tab",L"Trash"):tcard_text(L"sidebar.heading", L"Notes"));
     SetWindowTextW(GetDlgItem(hwnd, kSearchLabel), tcard_text(L"search.label", L"Search notes"));
-    SendMessageW(g_search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tcard_text(L"search.placeholder", L"Search notes")));
+    SendMessageW(g_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(g_trash_mode?tcard_text(L"search.trash",L"Search the trash"):tcard_text(L"search.placeholder", L"Search notes")));
     SetWindowTextW(g_empty_state, g_cards.empty() ? tcard_text(L"empty.no_notes", L"No notes yet") : tcard_text(L"empty.no_match", L"No matching notes"));
     SetWindowTextW(g_clear_search, tcard_text(L"button.clear_search", L"Clear search"));
     SetWindowTextW(GetDlgItem(hwnd, kSortField), tcard_text(L"button.sort", L"Sort"));
+    SetWindowTextW(GetDlgItem(hwnd, kTagFilter), card_label_tags().c_str());
     SetWindowTextW(GetDlgItem(hwnd,kGlobalSettings),tcard_text(L"button.global_settings",L"Settings"));
     SetWindowTextW(GetDlgItem(hwnd, kNew), tcard_text(L"button.new", L"+  New"));
     SetWindowTextW(GetDlgItem(hwnd, kDelete), tcard_text(L"button.delete", L"Delete"));
-    SetWindowTextW(GetDlgItem(hwnd, kOpen), g_trash_mode?tcard_text(L"trash.restore",L"Restore"):tcard_text(L"button.open", L"Pop out"));
-    SetWindowTextW(GetDlgItem(hwnd, kEdit), g_trash_mode?tcard_text(L"trash.remove",L"Delete permanently"):tcard_text(L"button.edit", L"Edit"));
-    SetWindowTextW(GetDlgItem(hwnd, kSave), tcard_text(L"button.save", L"Save"));
-    SetWindowTextW(GetDlgItem(hwnd, kCancel), tcard_text(L"button.cancel", L"Cancel"));
-    SetWindowTextW(GetDlgItem(hwnd,kEditorToolFirst+11),tcard_text(g_editor_preview?L"button.edit":L"button.preview",g_editor_preview?L"Edit":L"Preview"));
-    for(int i=0;i<tcard_tools::count;++i){g_editor_tips[i]=tcard_text(tcard_tools::keys[i],tcard_tools::tips[i]);
-        if(g_editor_tooltip){TTTOOLINFOW info{};info.cbSize=sizeof(info);info.hwnd=hwnd;info.uId=reinterpret_cast<UINT_PTR>(GetDlgItem(hwnd,kEditorToolFirst+i));info.lpszText=g_editor_tips[i].data();SendMessageW(g_editor_tooltip,TTM_UPDATETIPTEXTW,0,reinterpret_cast<LPARAM>(&info));}}
-
-    SetWindowTextW(GetDlgItem(hwnd, kAppearance), g_appearance_open ? tcard_text(L"button.back_to_note", L"Back to note") : tcard_text(L"button.appearance", L"Appearance"));
-    for (const auto& choice : kColorChoices) SetWindowTextW(GetDlgItem(hwnd, choice.id), tcard_color_name(choice.id));
-    SetWindowTextW(GetDlgItem(hwnd, 1030), tcard_text(L"label.font", L"Font"));
-    SetWindowTextW(GetDlgItem(hwnd, 1031), tcard_text(L"label.size", L"Size"));
-    SetWindowTextW(GetDlgItem(hwnd, 1032), tcard_text(L"label.text_format", L"Text format"));
-    SetWindowTextW(GetDlgItem(hwnd, 1033), tcard_text(L"label.paper_color", L"Paper color"));
-    SendMessageW(g_title_editor, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tcard_text(L"title.placeholder", L"Title")));
-    SendMessageW(g_font_family_editor, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tcard_text(L"font.family_placeholder", L"Font family")));
-    SendMessageW(g_font_size_editor, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tcard_text(L"label.size", L"Size")));
-    SendMessageW(g_markdown, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_markdown, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tcard_text(L"format.plain", L"Plain text")));
-    SendMessageW(g_markdown, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tcard_text(L"format.markdown", L"Markdown")));
-    const LRESULT selected = selected_index();
-    select_text_format(g_markdown, g_editing?g_editor_markdown:(selected >= 0 && g_cards[static_cast<size_t>(selected)].markdown));
+    SetWindowTextW(GetDlgItem(hwnd, kOpen), g_trash_mode?tcard_text(L"trash.restore",L"Restore"):kOpenGlyph);
+    SetWindowTextW(GetDlgItem(hwnd, kEdit), tcard_text(L"trash.remove",L"Delete permanently"));
     SetWindowTextW(g_view_button,g_trash_mode?tcard_text(L"trash.back",L"Notes"):tcard_text(L"trash.tab",L"Trash"));
-    if (!g_editing) refresh_preview();
+    refresh_preview();
 }
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    if (message == tcard_find::closed_message()) { card_mark_preview(false, false); return 0; }
+    if (message == tcard_find::moved_message()) { update_vertical_scroll(g_preview); return 0; }
+    if (message == tcard_md::rendered_message()) { if (reinterpret_cast<HWND>(wParam) == g_preview) card_mark_preview(true, false); return 0; }
+    if (message == tcard_md::toggle_message()) { if (reinterpret_cast<HWND>(wParam) == g_preview && lParam >= 0) card_toggle_preview(static_cast<size_t>(lParam)); return 0; }
     switch (message) {
+    case WM_SYSCOMMAND:
+        // Resident: the window's own close button (and Alt+F4) hides the window and TCard keeps running.
+        if (g_agent && (wParam & 0xfff0) == SC_CLOSE) { g_agent_hide = true; SendMessageW(hwnd, WM_CLOSE, 0, 0); g_agent_hide = false; return 0; }
+        break;
     case kRendererClip:
         if (lParam) {
             auto* entry = reinterpret_cast<CardWindow*>(lParam);
@@ -1679,40 +1687,26 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     case kRendererDelete:
         if (wParam) delete_card_id(reinterpret_cast<CardWindow*>(wParam)->id);
         return 0;
+    case kRendererToggle:
+        if (wParam) {
+            auto* entry = reinterpret_cast<CardWindow*>(wParam);
+            if (card_window_live(entry)) {
+                // The window shows the rendered text (date fields filled in): the place counts only where source and shown text agree.
+                const std::wstring id = entry->id; const auto found = std::find_if(g_cards.begin(), g_cards.end(), [&](const auto& value) { return value.id == id; });
+                if (found != g_cards.end()) { SYSTEMTIME now{}; GetLocalTime(&now); auto probe = found->source; if (tcard_md::toggle_source(probe, tcard::Render(found->source, now), static_cast<size_t>(lParam))) card_toggle_box(id, static_cast<size_t>(lParam)); }
+            }
+        }
+        return 0;
+    case kRendererTags:
+        if (wParam && !g_storage_locked) {
+            auto* card = reinterpret_cast<CardWindow*>(wParam); const std::wstring id = card->id;
+            HWND owner = g_get_card_window && card->handle ? g_get_card_window(card->handle) : nullptr;
+            card_edit_tags(owner ? owner : hwnd, id, false);
+        }
+        return 0;
     case kRendererShowList:
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
-        return 0;
-    case kRendererEdit:
-        if(g_storage_locked)return FALSE;
-        if (g_editing) {
-            MessageBoxW(g_main, tcard_text(L"message.finish_edit", L"Finish the current list edit before editing a standalone note."), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_OK | MB_ICONINFORMATION);
-            return 0;
-        }
-        if (wParam) {
-            auto* entry = reinterpret_cast<CardWindow*>(wParam);
-            if (!card_window_live(entry)) return 0;
-            if(g_trash_mode)card_set_view(false);
-            bool visible = false;
-            for (size_t i = 0; i < g_visible_indices.size(); ++i) {
-                if (g_cards[g_visible_indices[i]].id == entry->id) {
-                    SendMessageW(g_list, LB_SETCURSEL, static_cast<WPARAM>(i), 0);
-                    visible = true;
-                    break;
-                }
-            }
-            if (!visible) {
-                SetWindowTextW(g_search, L"");
-                fill_list();
-                for (size_t i = 0; i < g_visible_indices.size(); ++i) {
-                    if (g_cards[g_visible_indices[i]].id == entry->id) {
-                        SendMessageW(g_list, LB_SETCURSEL, static_cast<WPARAM>(i), 0);
-                        break;
-                    }
-                }
-            }
-        }
-        set_editing(true);
         return 0;
 
     case WM_CONTEXTMENU:
@@ -1723,29 +1717,51 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             POINT clientPoint = point;
             ScreenToClient(g_list, &clientPoint);
             const LRESULT hit = SendMessageW(g_list, LB_ITEMFROMPOINT, 0, MAKELPARAM(clientPoint.x, clientPoint.y));
-            if (reinterpret_cast<HWND>(wParam) == g_list && !HIWORD(hit) && LOWORD(hit) < g_visible_indices.size()) SendMessageW(g_list, LB_SETCURSEL, LOWORD(hit), 0);
+            const bool onRow = reinterpret_cast<HWND>(wParam) == g_list && !HIWORD(hit) && LOWORD(hit) < g_visible_indices.size();
+            // A right-click on one of several marked notes acts on all of them and leaves the shown note alone.
+            if (!g_trash_mode && onRow && card_bulk_menu(hwnd, point, g_cards[g_visible_indices[LOWORD(hit)]].id)) return 0;
+            if (onRow) SendMessageW(g_list, LB_SETCURSEL, LOWORD(hit), 0);
             if(!card_select_note())return 0;
-            if(g_editing&&!save_edit())return 0;
             HMENU menu = CreatePopupMenu();
             if (!menu) return 0;
             if(g_trash_mode){
                 const auto selected=card_view_index();const bool readable=selected>=0&&g_trash_records[static_cast<size_t>(selected)].readable;
                 AppendMenuW(menu,MF_STRING|(readable?0:MF_GRAYED),kOpen,tcard_text(L"trash.restore",L"Restore"));
+                AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
                 AppendMenuW(menu,MF_STRING|(readable?0:MF_GRAYED),kEdit,tcard_text(L"trash.remove",L"Delete permanently"));
                 const auto command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY,point.x,point.y,hwnd,nullptr);DestroyMenu(menu);
                 if(command)SendMessageW(hwnd,WM_COMMAND,command,0);return 0;
             }
-            AppendMenuW(menu, MF_STRING, kContextOpen, tcard_text(L"context.open", L"Open"));
-            AppendMenuW(menu, MF_STRING, kContextEdit, tcard_text(L"context.edit", L"Edit"));
+            // Order: copy, note actions, delete last and alone. Selection commands appear only for a right-click on the text.
+            const UINT none = selected_index() >= 0 ? 0 : MF_GRAYED;
+            if (reinterpret_cast<HWND>(wParam) == g_preview) {
+                DWORD first = 0, last = 0; SendMessageW(g_preview, EM_GETSEL, reinterpret_cast<WPARAM>(&first), reinterpret_cast<LPARAM>(&last));
+                AppendMenuW(menu, MF_STRING | (first != last ? 0 : MF_GRAYED), kContextCopy, tcard_text(L"copy.selection", L"Copy"));
+                AppendMenuW(menu, MF_STRING | none, kContextSelect, tcard_text(L"copy.all", L"Select all"));
+                AppendMenuW(menu, MF_STRING | none, kContextFind, tcard_text(L"find.menu", L"Find in note... (Ctrl+F)"));
+            }
+            AppendMenuW(menu, MF_STRING | none, kContextBody, tcard_text(L"copy.body", L"Copy note text"));
+            AppendMenuW(menu, MF_STRING | none, kContextNote, tcard_text(L"copy.note", L"Copy title and note"));
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, kContextDelete, tcard_text(L"context.delete", L"Delete"));
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | none, kContextOpen, tcard_text(L"context.open", L"Open"));
             clip_menu(menu, selected_index() >= 0);
+            std::vector<std::wstring> tagNames;
+            const std::wstring tagNote = selected_index() >= 0 ? g_cards[static_cast<size_t>(selected_index())].id : std::wstring();
+            card_append_tags(menu, tagNote, tagNames);
+            if (!tagNote.empty()) card_append_colors(menu, g_cards[static_cast<size_t>(selected_index())].color);
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | none, kContextDelete, tcard_text(L"context.delete", L"Delete"));
             const UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, hwnd, nullptr);
             DestroyMenu(menu);
-            if (command == kContextOpen) open_selected();
-            else if (command == kContextEdit) set_editing(true);
+            if (card_handle_tags(hwnd, command, tagNote, tagNames)) {}
+            else if (card_pick_color(hwnd, command, tagNote)) {}
+            else if (command == kContextOpen) open_selected();
             else if (command == kContextDelete) delete_selected();
+            else if (command == kContextCopy) card_copy_preview(0);
+            else if (command == kContextBody) card_copy_preview(1);
+            else if (command == kContextNote) card_copy_preview(2);
+            else if (command == kContextSelect) { SetFocus(g_preview); SendMessageW(g_preview, EM_SETSEL, 0, -1); }
+            else if (command == kContextFind) card_open_find();
             else if (command >= 1306 && command <= 1309)
                 SendMessageW(hwnd,WM_COMMAND,command,0);
             return 0;
@@ -1754,23 +1770,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_CLOSE:
         if(g_key_active)return 0;
         {
-        if (g_editing) {
-            const int choice = MessageBoxW(hwnd, tcard_text(L"message.save_changes", L"Save changes to this card?"), tcard_lang::text(L"app.title", L"TCard").c_str(), MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON3);
-            if (choice == IDCANCEL) return 0;
-            if (choice == IDYES) {
-                save_edit();
-                if (g_editing) return 0;
-            } else {
-                set_editing(false);
-            }
-        }
+        if (g_agent && g_agent_hide) { ShowWindow(hwnd, SW_HIDE); return 0; }
         bool has_live_cards = false;
         if (g_get_card_window) {
             for (const auto& entry : g_card_windows) {
                 if (entry->handle && g_get_card_window(entry->handle)) { has_live_cards = true; break; }
             }
         }
-        if (has_live_cards) {
+        if (has_live_cards && !g_agent) {
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         }
@@ -1782,11 +1789,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             RECT rc{}; GetClientRect(hwnd, &rc);
             HBRUSH shell = CreateSolidBrush(RGB(246, 245, 242));
             FillRect(reinterpret_cast<HDC>(wParam), &rc, shell); DeleteObject(shell);
-            rc.left = 288;
+            rc.left = g_list_shown;
             if (g_preview_brush) FillRect(reinterpret_cast<HDC>(wParam), &rc, g_preview_brush);
-            RECT underline{20, 98, rc.left - 20, 99};
+            RECT underline{20, 67, rc.left - 20, 68};
             SetDCBrushColor(reinterpret_cast<HDC>(wParam), RGB(210, 208, 199));
             FillRect(reinterpret_cast<HDC>(wParam), &underline, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            // The search field's frame; the edit control lies inside it.
+            const HDC dc = reinterpret_cast<HDC>(wParam); HPEN pen = CreatePen(PS_SOLID, 1, RGB(196, 193, 184));
+            const HGDIOBJ oldPen = SelectObject(dc, pen), oldBrush = SelectObject(dc, GetStockObject(WHITE_BRUSH));
+            RoundRect(dc, kSearchLeft, kSearchTop, kSearchLeft + search_width(), kSearchTop + kRowHeight, 8, 8);
+            SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
             return 1;
         }
     case WM_CTLCOLORLISTBOX:
@@ -1797,17 +1809,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
         if (reinterpret_cast<HWND>(lParam) == g_search) {
-            SetBkColor(reinterpret_cast<HDC>(wParam), RGB(235, 235, 235));
+            SetBkColor(reinterpret_cast<HDC>(wParam), RGB(255, 255, 255));
             SetTextColor(reinterpret_cast<HDC>(wParam), RGB(37, 37, 37));
-            SetDCBrushColor(reinterpret_cast<HDC>(wParam), RGB(235, 235, 235));
-            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+        }
+        if (reinterpret_cast<HWND>(lParam) == g_detail_dates && g_preview_brush) {
+            const COLORREF ink = tile_ink(g_preview_color);
+            SetBkColor(reinterpret_cast<HDC>(wParam), g_preview_color);
+            SetTextColor(reinterpret_cast<HDC>(wParam), RGB((GetRValue(ink) + GetRValue(g_preview_color)) / 2, (GetGValue(ink) + GetGValue(g_preview_color)) / 2, (GetBValue(ink) + GetBValue(g_preview_color)) / 2));
+            return reinterpret_cast<LRESULT>(g_preview_brush);
         }
         if ((reinterpret_cast<HWND>(lParam) == g_preview ||
              reinterpret_cast<HWND>(lParam) == g_detail_title ||
-             reinterpret_cast<HWND>(lParam) == g_title_editor ||
-             reinterpret_cast<HWND>(lParam) == g_title_line ||
-             reinterpret_cast<HWND>(lParam) == g_source_editor ||
-             (GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) >= 1030 && GetDlgCtrlID(reinterpret_cast<HWND>(lParam)) <= 1033)) && g_preview_brush) {
+             reinterpret_cast<HWND>(lParam) == g_title_line) && g_preview_brush) {
             SetBkColor(reinterpret_cast<HDC>(wParam), g_preview_color);
             SetTextColor(reinterpret_cast<HDC>(wParam), RGB(37, 37, 37));
             return reinterpret_cast<LRESULT>(g_preview_brush);
@@ -1818,13 +1832,20 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     case WM_CREATE: {
         g_main = hwnd;
+        g_list_width = card_recall_split();
         tcard_lang::initialize();
+        // A language given on the command line wins for this run; an unknown code falls back to English as elsewhere.
+        if (!g_language_argument.empty() && g_language_argument != tcard_lang::g_code) tcard_lang::load(g_language_argument);
         g_ui_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         g_button_font = CreateFontW(tcard_lang::g_code == L"ja" ? -12 : -13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         g_heading_font = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        g_chip_font = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
+        g_icon_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
         g_tile_title_font = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
         g_tile_excerpt_font = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
@@ -1832,7 +1853,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         g_search = CreateWindowExW(0, L"EDIT", nullptr,
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 56, 260, 36, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearch)), GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_search, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        SendMessageW(g_search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tcard_text(L"search.placeholder", L"Search notes")));
+        SendMessageW(g_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tcard_text(L"search.placeholder", L"Search notes")));
         HWND searchLabel = CreateWindowExW(0, L"STATIC", tcard_text(L"search.label", L"Search notes"), WS_CHILD, 20, 48, 160, 18, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSearchLabel)), GetModuleHandleW(nullptr), nullptr);
         SendMessageW(searchLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_tile_excerpt_font), TRUE);
         g_view_button=CreateWindowExW(0,L"BUTTON",tcard_text(L"trash.tab",L"Trash"),WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,16,0,72,32,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kViewButton)),GetModuleHandleW(nullptr),nullptr);
@@ -1846,66 +1867,26 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL, 245, 0, 400, 300, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kPreview)), GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_preview, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(24, 18));
         SendMessageW(g_preview, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
+        SetWindowSubclass(g_list, card_list_proc, 3, 0);
         g_detail_title = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 312, 64, 320, 28, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_detail_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_heading_font), TRUE);
-        g_title_editor = CreateWindowExW(0, L"EDIT", nullptr,
-            WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP, 245, 0, 400, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTitleEditor)), GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(g_title_editor, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(16, 16));
-        SendMessageW(g_title_editor, WM_SETFONT, reinterpret_cast<WPARAM>(g_heading_font), TRUE);
+        g_detail_dates = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX, 312, 40, 320, 16, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(g_detail_dates, WM_SETFONT, reinterpret_cast<WPARAM>(g_button_font), TRUE);
         g_title_line = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | SS_OWNERDRAW,
             245, 30, 400, 2, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
-        g_source_editor = tcard_edit::create(hwnd, kSourceEditor, kSave, L"", 245, 34, 400, 266, GetModuleHandleW(nullptr));
-        tcard_tools::attach(g_source_editor);
-        g_editor_tooltip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,0,0,0,0,hwnd,nullptr,GetModuleHandleW(nullptr),nullptr);
-        for(int i=0;i<tcard_tools::count;++i){
-            HWND tool=CreateWindowExW(0,L"BUTTON",i==11?tcard_text(L"button.preview",L"Preview"):tcard_tools::labels[i],WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
-                0,0,26,30,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditorToolFirst+i)),GetModuleHandleW(nullptr),nullptr);
-            SendMessageW(tool,WM_SETFONT,reinterpret_cast<WPARAM>(g_button_font?g_button_font:g_ui_font),0);SetWindowSubclass(tool,tcard_ui::button_proc,1,0);
-            g_editor_tips[i]=tcard_text(tcard_tools::keys[i],tcard_tools::tips[i]);
-            if(g_editor_tooltip){TTTOOLINFOW info{};info.cbSize=sizeof(info);info.uFlags=TTF_IDISHWND|TTF_SUBCLASS;info.hwnd=hwnd;info.uId=reinterpret_cast<UINT_PTR>(tool);info.lpszText=g_editor_tips[i].data();SendMessageW(g_editor_tooltip,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&info));}
-        }
-        ShowWindow(g_source_editor, SW_HIDE);
-        tcard_edit::attach(g_title_editor, false, kSave);
         tcard_edit::attach(g_search, false);
-        g_font_family_editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP, 0, 0, 180, 240, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kFontFamily)), GetModuleHandleW(nullptr), nullptr);
-        populate_font_families(g_font_family_editor);
-        for (HWND control : {g_font_family_editor}) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        g_font_size_editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", nullptr, WS_CHILD | CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP, 0, 0, 200, 240, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kFontSize)), GetModuleHandleW(nullptr), nullptr);
-        tcard_ui::create_label(hwnd, 1030, tcard_text(L"label.font", L"Font"), g_ui_font);
-        tcard_ui::create_label(hwnd, 1031, tcard_text(L"label.size", L"Size"), g_ui_font);
-        tcard_ui::create_label(hwnd, 1032, tcard_text(L"label.text_format", L"Text format"), g_ui_font);
-        tcard_ui::create_label(hwnd, 1033, tcard_text(L"label.paper_color", L"Paper color"), g_ui_font);
-        SendMessageW(g_font_size_editor, CB_LIMITTEXT, 64, 0);
-        SendMessageW(g_title_editor, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tcard_text(L"title.placeholder", L"Title")));
-        g_markdown = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VSCROLL | CBS_DROPDOWNLIST | WS_TABSTOP, 0, 0, 140, 180, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMarkdown)), GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(g_markdown, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tcard_text(L"format.plain", L"Plain text")));
-        SendMessageW(g_markdown, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(tcard_text(L"format.markdown", L"Markdown")));
-        SendMessageW(g_markdown, CB_SETCURSEL, 0, 0);
-        for (HWND control : {g_font_size_editor, g_markdown}) SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        SendMessageW(g_font_family_editor, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tcard_text(L"font.family_placeholder", L"Font family")));
-        SendMessageW(g_font_size_editor, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(tcard_text(L"label.size", L"Size")));
-        SendMessageW(g_source_editor, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELONG(24, 18));
-        SendMessageW(g_source_editor, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        SendMessageW(g_source_editor, EM_SETLIMITTEXT, tcard_clip::max_source, 0);
+        SetWindowSubclass(g_search, card_search_cue, 0x54435343, 0);
         g_empty_state = CreateWindowExW(0, L"STATIC", tcard_text(L"empty.no_notes", L"No notes yet"), WS_CHILD | SS_CENTER, 16, 160, 250, 24, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_empty_state, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
         g_clear_search = CreateWindowExW(0, L"BUTTON", tcard_text(L"button.clear_search", L"Clear search"), WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, 16, 196, 140, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kClearSearch)), GetModuleHandleW(nullptr), nullptr);
         SendMessageW(g_clear_search, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui_font), TRUE);
-        HWND heading = CreateWindowExW(0, L"STATIC", tcard_text(L"sidebar.heading", L"Notes"), WS_CHILD | WS_VISIBLE, 16, 12, 70, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kHeading)), GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(heading, WM_SETFONT, reinterpret_cast<WPARAM>(g_heading_font ? g_heading_font : g_ui_font), TRUE);
-        for (const auto& choice : kColorChoices) {
-            HWND swatch = CreateWindowExW(0, L"BUTTON", tcard_color_name(choice.id), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                0, 0, 21, 21, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(choice.id)), GetModuleHandleW(nullptr), nullptr);
-            SendMessageW(swatch, WM_SETFONT, reinterpret_cast<WPARAM>(g_tile_excerpt_font), TRUE);
-        }
+        CreateWindowExW(0, L"BUTTON", card_label_tags().c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 212, 40, 60, 32, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTagFilter)), GetModuleHandleW(nullptr), nullptr);
+        CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOTIFY, 72, 72, 200, 26, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTagStrip)), GetModuleHandleW(nullptr), nullptr);
         CreateWindowExW(0, L"BUTTON", tcard_text(L"button.new", L"+  New"), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 8, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kNew)), GetModuleHandleW(nullptr), nullptr);
         CreateWindowExW(0, L"BUTTON", tcard_text(L"button.delete", L"Delete"), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 8, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDelete)), GetModuleHandleW(nullptr), nullptr);
         CreateWindowExW(0, L"BUTTON", tcard_text(L"context.open", L"Open"), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 84, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kOpen)), GetModuleHandleW(nullptr), nullptr);
-        CreateWindowExW(0, L"BUTTON", tcard_text(L"context.edit", L"Edit"), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 160, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEdit)), GetModuleHandleW(nullptr), nullptr);
-        CreateWindowExW(0, L"BUTTON", tcard_text(L"button.save", L"Save"), WS_CHILD | BS_PUSHBUTTON, 236, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kSave)), GetModuleHandleW(nullptr), nullptr);
-        CreateWindowExW(0, L"BUTTON", tcard_text(L"button.cancel", L"Cancel"), WS_CHILD | BS_PUSHBUTTON, 312, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCancel)), GetModuleHandleW(nullptr), nullptr);
-        CreateWindowExW(0, L"BUTTON", tcard_text(L"button.appearance", L"Appearance"), WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, 0, 0, 104, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kAppearance)), GetModuleHandleW(nullptr), nullptr);
-        for (int id : {kViewButton, kNew, kDelete, kOpen, kEdit, kSave, kCancel, kClearSearch, kAppearance, kColorYellow, kColorGreen, kColorBlue, kColorPink, kColorLavender, kColorNeutral}) {
+        CreateWindowExW(0, L"BUTTON", tcard_text(L"trash.remove", L"Delete permanently"), WS_CHILD | BS_PUSHBUTTON, 160, 340, 70, 28, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEdit)), GetModuleHandleW(nullptr), nullptr);
+        for (int id : {kViewButton, kNew, kDelete, kOpen, kEdit, kClearSearch, kTagFilter}) {
             HWND button = GetDlgItem(hwnd, id);
             SetWindowLongPtrW(button, GWL_STYLE, GetWindowLongPtrW(button, GWL_STYLE) | WS_TABSTOP);
             SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(g_tile_excerpt_font), TRUE);
@@ -1914,16 +1895,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         }
         SetWindowTextW(GetDlgItem(hwnd, kNew), tcard_text(L"button.new", L"+  New"));
         SetWindowTextW(GetDlgItem(hwnd, kDelete), tcard_text(L"button.delete", L"Delete"));
-        SetWindowTextW(GetDlgItem(hwnd, kOpen), g_trash_mode?tcard_text(L"trash.restore",L"Restore"):tcard_text(L"button.open", L"Pop out"));
-        ShowWindow(GetDlgItem(hwnd, kAppearance), SW_HIDE);
-        ShowWindow(g_font_family_editor, SW_HIDE);
-        ShowWindow(g_font_size_editor, SW_HIDE);
-    ShowWindow(g_markdown, SW_HIDE);
+        SetWindowTextW(GetDlgItem(hwnd, kOpen), g_trash_mode?tcard_text(L"trash.restore",L"Restore"):kOpenGlyph);
+        // The pop-out button shows a symbol; its name is given as a tip.
+        g_tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (g_tips) {
+            TOOLINFOW tip{}; tip.cbSize = TTTOOLINFOW_V2_SIZE; // accepted by both generations of the common controls tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS; tip.hwnd = hwnd;
+            tip.uId = reinterpret_cast<UINT_PTR>(GetDlgItem(hwnd, kOpen)); tip.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(g_tips, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+        }
         ShowWindow(g_title_line, SW_SHOW);
-        for (const auto& choice : kColorChoices) ShowWindow(GetDlgItem(hwnd, choice.id), SW_HIDE);
         SendMessageW(g_preview, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
-        SendMessageW(g_source_editor, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
-        SendMessageW(g_title_editor, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         g_sync_client.SetDirectory(module_dir());
         create_sort(hwnd);
         refresh_language_ui(hwnd);
@@ -1932,23 +1913,66 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         tcard::ConfigureCustomVariables(resolve_tclock_ini());
         g_sync_client.SetStorage(g_file_path);
         const auto syncSettings=tcard_bridge::ReadSettings(preferences_path());
-        g_storage_locked=!g_sync_client.Recover();
+        // After a Windows reinstall the saved key controls stay sealed to the old account; unlock with the recovery words.
+        // With a master password set, nothing below can open key material until it has been entered.
+        if(!card_master_unlock(hwnd))return -1;
+        const auto orphaned=[]{return tcard_storage::Orphaned(g_file_path)||tcard_storage::Orphaned(g_sync_client.Profile());};
+        if(orphaned())card_recover_store(hwnd);
+        g_storage_locked=orphaned()||!g_sync_client.Recover();
         const bool syncPrepared=!g_storage_locked&&card_sync_start(hwnd,syncSettings,true);
         const auto existingRoot=GetFileAttributesW(g_file_path.c_str());
         const auto rootError=existingRoot==INVALID_FILE_ATTRIBUTES?GetLastError():ERROR_SUCCESS;
         const bool newStore=existingRoot==INVALID_FILE_ATTRIBUTES&&(rootError==ERROR_FILE_NOT_FOUND||rootError==ERROR_PATH_NOT_FOUND);
-        const bool cardsLoaded=!g_storage_locked&&(tcard_storage::Required(g_file_path)?tcard::LoadCardSnapshot(g_file_path,g_cards):tcard::LoadCards(g_file_path,g_cards));
+        bool cardsLoaded=!g_storage_locked&&(tcard_storage::Required(g_file_path)?tcard::LoadCardSnapshot(g_file_path,g_cards):tcard::LoadCards(g_file_path,g_cards));
+        if(!cardsLoaded&&!g_storage_locked&&tcard_storage::Required(g_file_path)){
+            // Unencrypted files copied into the encrypted folder make the whole snapshot unreadable; set them aside once.
+            unsigned moved=0,private_=0;std::string reason;
+            if(tcard_storage::Settle(g_file_path,moved,reason)&&moved){tcard_storage::Settle(g_sync_client.Profile(),private_,reason);cardsLoaded=tcard::LoadCardSnapshot(g_file_path,g_cards);}
+            // A failed encrypted load is not an empty store: keep the owner closed so nothing is saved over it.
+            if(!cardsLoaded)g_storage_locked=true;
+        }
         if (!cardsLoaded) {
             if (!g_storage_locked&&!tcard_storage::Required(g_file_path)&&newStore) seed_cards_if_empty();
             else if (g_storage_locked||!tcard_storage::Ready(g_file_path)) MessageBoxW(hwnd,tcard_text(L"storage.locked",L"Encrypted card storage is locked or migration is incomplete. Existing data has been preserved."),L"TCard",MB_OK|MB_ICONERROR);
         }
         if(syncPrepared&&cardsLoaded)g_sync_client.Start(syncSettings);
+        // Browser access is off unless enabled with a password; the worker never reads the note folders itself.
+        card_web_apply();
         SetTimer(hwnd,kSyncTimer,3000,nullptr);
         SetTimer(hwnd,kTrashTimer,60*1000,nullptr);
+        card_settle_tags();
         fill_list();
+        g_last_note=card_recall_note();
+        if(!g_last_note.empty())card_select_id(g_last_note);
         refresh_preview();
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == hwnd) {
+            POINT point{}; GetCursorPos(&point); ScreenToClient(hwnd, &point);
+            if (point.x >= g_list_shown - 6 && point.x <= g_list_shown + 10) { SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); return TRUE; }
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        if (static_cast<short>(LOWORD(lParam)) >= g_list_shown - 6 && static_cast<short>(LOWORD(lParam)) <= g_list_shown + 10) { g_split_drag = true; SetCapture(hwnd); return 0; }
+        break;
+    case WM_MOUSEMOVE:
+        if (g_split_drag) {
+            RECT client{}; GetClientRect(hwnd, &client);
+            const int wanted = (std::max)(kListWidthMin, (std::min)(static_cast<int>(static_cast<short>(LOWORD(lParam))), static_cast<int>(client.right) - 400));
+            if (wanted != g_list_width || wanted != g_list_shown) {
+                g_list_width = wanted; SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            }
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (g_split_drag) { ReleaseCapture(); return 0; }
+        break;
+    case WM_CAPTURECHANGED:
+        if (g_split_drag) { g_split_drag = false; card_remember_split(g_list_width); }
+        break;
     case WM_GETMINMAXINFO:
         if (lParam) {
             auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
@@ -1961,49 +1985,43 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         {
             const int width = LOWORD(lParam);
             const int height = HIWORD(lParam);
-            const int listWidth = 288;
+            // The note side keeps at least 400 px; the list never goes below its built-in width.
+            const int listWidth = g_list_shown = (std::max)(kListWidthMin, (std::min)(g_list_width, width - 400));
+            const int kSearchWidth = search_width();
             const int contentX = listWidth + 24;
             const int contentWidth = (std::max)(1, width - contentX - 24);
-            MoveWindow(g_trash_info,contentX,height-48,contentWidth,32,TRUE);
-            MoveWindow(g_search, 20, 44, (std::max)(120, listWidth - 40), 24, TRUE);
-            MoveWindow(g_list, 16, 76, (std::max)(120, listWidth - 32), (std::max)(80, height - 136), TRUE);
-            const int footerY = height - 48;
-            MoveWindow(g_view_button,16,footerY,72,32,TRUE);
-            MoveWindow(GetDlgItem(hwnd, kSortField), 96, footerY, 80, 32, TRUE);
-            MoveWindow(GetDlgItem(hwnd,kGlobalSettings),184,footerY,88,32,TRUE);
-            MoveWindow(g_empty_state, 16, 132, (std::max)(120, listWidth - 32), 24, TRUE);
-            MoveWindow(g_clear_search, 16, 168, (std::max)(120, listWidth - 32), 32, TRUE);
-            const int titleHeight = title_height();
-            MoveWindow(g_detail_title, contentX, 64, contentWidth, titleHeight, TRUE);
-            MoveWindow(GetDlgItem(hwnd, kAppearance), contentX, 8, 104, 32, TRUE);
-            for (size_t i = 0; i < ARRAYSIZE(kColorChoices); ++i) {
-                MoveWindow(GetDlgItem(hwnd, kColorChoices[i].id), contentX + 92 + static_cast<int>(i) * 30, 188, 26, 26, TRUE);
-            }
-            const int settingsWidth = min(360, contentWidth);
-            tcard_ui::layout_setting(GetDlgItem(hwnd, 1030), g_font_family_editor, contentX, 64, settingsWidth, true);
-            tcard_ui::layout_setting(GetDlgItem(hwnd, 1031), g_font_size_editor, contentX, 104, settingsWidth, true);
-            tcard_ui::layout_setting(GetDlgItem(hwnd, 1032), g_markdown, contentX, 144, settingsWidth, true);
-            MoveWindow(GetDlgItem(hwnd, 1033), contentX, 191, 84, 22, TRUE);
-            const int editTop = 64;
-            const int sourceTop = editTop + 44;
-            const int previewTop = 64 + titleHeight + 8;
-            MoveWindow(g_preview, contentX, previewTop, contentWidth, max(1, height - previewTop - (g_trash_mode?56:g_editing?46:16)), TRUE);
-            MoveWindow(g_title_editor, contentX, editTop, contentWidth, 30, TRUE);
-            MoveWindow(g_title_line, contentX, g_editing ? editTop + 31 : 64 + titleHeight + 3, contentWidth, 1, TRUE);
-            MoveWindow(g_source_editor, contentX, sourceTop, contentWidth, (std::max)(1, height - sourceTop - (g_editing?46:16)), TRUE);
-            card_editor_tools(height,contentX);
-            update_vertical_scroll(g_preview);
-            update_vertical_scroll(g_source_editor);
-            MoveWindow(GetDlgItem(hwnd, kDelete), listWidth - 156, 8, 64, 32, TRUE);
-            MoveWindow(GetDlgItem(hwnd, kNew), listWidth - 84, 8, 68, 32, TRUE);
-            MoveWindow(GetDlgItem(hwnd, kOpen), width - (g_trash_mode?256:192), 8, 96, 32, TRUE);
-            MoveWindow(GetDlgItem(hwnd, kEdit), width - (g_trash_mode?152:88), 8, g_trash_mode?128:64, 32, TRUE);
-            MoveWindow(GetDlgItem(hwnd, kSave), width - 96, 8, 72, 32, TRUE);
-            MoveWindow(GetDlgItem(hwnd, kCancel), width - 176, 8, 72, 32, TRUE);
+            MoveWindow(g_trash_info,contentX,height-40,contentWidth,28,TRUE);
+            // First row: search, Delete, New. Second row: the tag button and, beside it, the tags the list is narrowed to.
+            MoveWindow(g_search, kSearchLeft + 8, kSearchTop + 3, kSearchWidth - 16, kRowHeight - 6, TRUE);
+            MoveWindow(GetDlgItem(hwnd, kDelete), kSearchLeft + kSearchWidth + 6, kSearchTop, 48, kRowHeight, TRUE);
+            MoveWindow(GetDlgItem(hwnd, kNew), kSearchLeft + kSearchWidth + 60, kSearchTop, 60, kRowHeight, TRUE);
+            MoveWindow(GetDlgItem(hwnd, kTagFilter), 16, 38, 48, 24, TRUE);
+            MoveWindow(GetDlgItem(hwnd, kTagStrip), 68, 38, (std::max)(40, listWidth - 16 - 68), 24, TRUE);
+            const int footerY = height - kRowHeight - 10;
+            MoveWindow(g_list, 16, 72, (std::max)(120, listWidth - 32), (std::max)(80, footerY - 8 - 72), TRUE);
+            MoveWindow(g_view_button,16,footerY,72,kRowHeight,TRUE);
+            MoveWindow(GetDlgItem(hwnd, kSortField), 96, footerY, 80, kRowHeight, TRUE);
+            MoveWindow(GetDlgItem(hwnd,kGlobalSettings),184,footerY,88,kRowHeight,TRUE);
+            MoveWindow(g_empty_state, 16, 128, (std::max)(120, listWidth - 32), 24, TRUE);
+            MoveWindow(g_clear_search, 16, 160, (std::max)(120, listWidth - 32), kRowHeight, TRUE);
+            // Note side: the title shares its row with the buttons at the right; below it the dates, a rule, the note.
+            const int titleHeight = title_height(), buttons = g_trash_mode ? 84 + 8 + 120 : 30;
+            MoveWindow(g_detail_title, contentX, 8, (std::max)(40, contentWidth - buttons - 8), titleHeight, TRUE);
+            MoveWindow(g_detail_dates, contentX, 8 + titleHeight, contentWidth, 16, TRUE);
+            MoveWindow(g_title_line, contentX, 8 + titleHeight + 19, contentWidth, 1, TRUE);
+            const int previewTop = 8 + titleHeight + 24;
+            MoveWindow(g_preview, contentX, previewTop, contentWidth, max(1, height - previewTop - (g_trash_mode?48:16)), TRUE);
+            update_vertical_scroll(g_preview); tcard_find::place(hwnd);
+            MoveWindow(GetDlgItem(hwnd, kOpen), g_trash_mode ? width - 24 - 120 - 8 - 84 : width - 24 - 30, 8, g_trash_mode ? 84 : 30, kRowHeight, TRUE);
+            MoveWindow(GetDlgItem(hwnd, kEdit), width - 24 - 120, 8, 120, kRowHeight, TRUE);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_NOTIFY:
+        if (g_tips && reinterpret_cast<const NMHDR*>(lParam)->hwndFrom == g_tips && reinterpret_cast<const NMHDR*>(lParam)->code == TTN_GETDISPINFOW) {
+            reinterpret_cast<NMTTDISPINFOW*>(lParam)->lpszText = const_cast<wchar_t*>(g_trash_mode ? tcard_text(L"trash.restore", L"Restore") : tcard_text(L"button.open", L"Pop out"));
+            return 0;
+        }
         return tcard_md::notify(lParam);
     case WM_MEASUREITEM:
         if (reinterpret_cast<MEASUREITEMSTRUCT*>(lParam)->CtlID == kList) {
@@ -2018,20 +2036,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             FillRect(item.hDC,&item.rcItem,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             return TRUE;
         }
+        if (reinterpret_cast<DRAWITEMSTRUCT*>(lParam)->CtlID == kTagStrip) { card_draw_strip(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam)); return TRUE; }
         if (reinterpret_cast<DRAWITEMSTRUCT*>(lParam)->CtlType == ODT_BUTTON) {
             const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-            if (const auto* choice = color_choice(item.CtlID)) {
-                const LRESULT selected = g_list ? SendMessageW(g_list, LB_GETCURSEL, 0, 0) : -1;
-                const bool active = selected >= 0 && static_cast<size_t>(selected) < g_visible_indices.size() &&
-                    (g_editing ? g_preview_color : parse_color(g_cards[g_visible_indices[static_cast<size_t>(selected)]].color)) == choice->color;
-                tcard_ui::paint_swatch(item, choice->color, active, tile_ink(choice->color));
-                return TRUE;
-            }
-            if(item.CtlID>=static_cast<UINT>(kEditorToolFirst)&&item.CtlID<static_cast<UINT>(kEditorToolFirst+tcard_tools::count)){
-                tcard_tools::paint(item,static_cast<int>(item.CtlID-kEditorToolFirst),g_preview_color,tile_ink(g_preview_color));return TRUE;
-            }
-            const COLORREF paper = item.CtlID == kViewButton || item.CtlID == kNew || item.CtlID == kDelete || item.CtlID == kClearSearch || item.CtlID == kSortField || item.CtlID == kGlobalSettings ? RGB(246, 245, 242) : g_preview_color;
-            tcard_ui::paint_button(item, paper, tile_ink(paper), g_button_font ? g_button_font : g_ui_font, item.CtlID == kSave || item.CtlID == kNew, item.CtlID == kViewButton && g_trash_mode);
+            const COLORREF paper = item.CtlID == kViewButton || item.CtlID == kNew || item.CtlID == kDelete || item.CtlID == kClearSearch || item.CtlID == kSortField || item.CtlID == kGlobalSettings || item.CtlID == kTagFilter ? RGB(246, 245, 242) : g_preview_color;
+            const HFONT face = item.CtlID == kOpen && !g_trash_mode && g_icon_font ? g_icon_font : g_button_font ? g_button_font : g_ui_font;
+            tcard_ui::paint_button(item, paper, tile_ink(paper), face, item.CtlID == kNew, item.CtlID == kViewButton && g_trash_mode);
             return TRUE;
         }
         if (reinterpret_cast<DRAWITEMSTRUCT*>(lParam)->CtlID == kList) {
@@ -2047,10 +2057,6 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             import_clip(LOWORD(wParam)-1300,index>=0?g_cards[static_cast<size_t>(index)].id:L"");
             return 0;
         }
-        if(LOWORD(wParam)>=kEditorToolFirst&&LOWORD(wParam)<kEditorToolFirst+tcard_tools::count&&HIWORD(wParam)==BN_CLICKED){card_editor_command(LOWORD(wParam)-kEditorToolFirst);return 0;}
-        if (LOWORD(wParam) == kSourceEditor && HIWORD(wParam) == EN_CHANGE) {
-            update_vertical_scroll(g_source_editor);
-        }
         if(LOWORD(wParam)==kGlobalSettings&&HIWORD(wParam)==BN_CLICKED){
             if(!card_show_settings())return 0;
             const auto language=tcard_lang::g_code;tcard_lang::initialize();
@@ -2063,50 +2069,27 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             tcard_fonts::defaults(true);
             for(const auto& entry:g_card_windows)if(entry->handle)
                 SendMessageW(g_get_card_window(entry->handle),tcard_fonts::refreshMessage,0,0);
-            if(g_editing){
-                const bool family=tcard_fonts::inherited(g_font_family_editor),size=tcard_fonts::inherited(g_font_size_editor);
-                tcard_fonts::inheritance(g_font_family_editor,false,family);
-                tcard_fonts::inheritance(g_font_size_editor,true,size);
-                double points=0;if(!g_editor_markdown&&tcard_fonts::read_size(g_font_size_editor,points))
-                    tcard_rich_edit::configure(g_source_editor,true,points,tcard_fonts::resolved_family(g_font_family_editor),g_preview_color,RGB(37,37,37),true);
-            }
             refresh_preview();update_open_card();return 0;
         }
+        if (LOWORD(wParam) == kTagStrip) { card_click_strip(hwnd, HIWORD(wParam)); return 0; }
+        if (LOWORD(wParam) == kTagFilter && HIWORD(wParam) == BN_CLICKED) { if (!g_trash_mode && !g_storage_locked) card_filter_tags(hwnd); return 0; }
         if (LOWORD(wParam) == kSortField && HIWORD(wParam) == BN_CLICKED) {
             show_sort();
             return 0;
         }
         if (LOWORD(wParam) == kSearch && HIWORD(wParam) == EN_CHANGE) { fill_list(); refresh_preview(); }
-        else if (LOWORD(wParam) == kList && HIWORD(wParam) == LBN_SELCHANGE) { card_select_note(); }
+        else if (LOWORD(wParam) == kList && HIWORD(wParam) == LBN_SELCHANGE) { if (!g_marked.empty()) { g_marked.clear(); InvalidateRect(g_list, nullptr, FALSE); } card_select_note(); card_note_chosen(); }
         else if (LOWORD(wParam) == kList && HIWORD(wParam) == LBN_DBLCLK) { if(g_trash_mode)card_restore_trash();else open_selected(); }
         else if (LOWORD(wParam) == kOpen) { if(g_trash_mode)card_restore_trash();else open_selected(); }
-        else if (LOWORD(wParam) == kEdit) { if(g_trash_mode)card_remove_trash(false);else set_editing(true); }
+        else if (LOWORD(wParam) == kEdit) { if(g_trash_mode)card_remove_trash(false); }
         else if (LOWORD(wParam) == kDelete) { if(!g_trash_mode)delete_selected(); }
-        else if (LOWORD(wParam) == kSave) save_edit();
-        else if (LOWORD(wParam) == kCancel) set_editing(false);
         else if (LOWORD(wParam) == kClearSearch) {
+            if (!g_trash_mode) card_clear_filter();
             SetWindowTextW(g_search, L"");
             fill_list();
             refresh_preview();
         }
-        else if (LOWORD(wParam) == kAppearance && HIWORD(wParam) == BN_CLICKED) {
-            g_appearance_open = !g_appearance_open;g_editor_preview=false;ShowWindow(g_preview,SW_HIDE);
-            SetWindowTextW(GetDlgItem(hwnd,kEditorToolFirst+11),tcard_text(L"button.preview",L"Preview"));
-            ShowWindow(g_font_family_editor, g_appearance_open ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_font_size_editor, g_appearance_open ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_markdown, g_appearance_open ? SW_SHOW : SW_HIDE);
-            for (int id : {1030, 1031, 1032, 1033}) ShowWindow(GetDlgItem(hwnd, id), g_appearance_open ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_title_editor, g_appearance_open ? SW_HIDE : SW_SHOW);
-            ShowWindow(g_title_line, g_appearance_open ? SW_HIDE : SW_SHOW);
-            ShowWindow(g_source_editor, g_appearance_open ? SW_HIDE : SW_SHOW);
-            SetWindowTextW(GetDlgItem(hwnd, kAppearance), g_appearance_open ? tcard_text(L"button.back_to_note", L"Back to note") : tcard_text(L"button.appearance", L"Appearance"));
-            for (const auto& choice : kColorChoices) ShowWindow(GetDlgItem(hwnd, choice.id), g_appearance_open ? SW_SHOW : SW_HIDE);
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
-        }
         else if (LOWORD(wParam) == kNew) {
-            if (g_editing) return 0;
             if(g_trash_mode)card_set_view(false);
             tcard::CardRecord card;
             tcard_apply_defaults(card);
@@ -2121,6 +2104,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             }
             g_cards.insert(g_cards.begin(),created[0]);
             SetWindowTextW(g_search, L"");
+            // A tag filter the new note does not pass would hide it at once: the note takes the filter's tags, and
+            // where the filter names none to give (untagged, any of several) the filter is dropped like the search text.
+            if (!card_tag_fresh(card.id)) card_clear_filter();
             fill_list();
             for (size_t row = 0; row < g_visible_indices.size(); ++row) {
                 if (g_cards[g_visible_indices[row]].id == card.id) {
@@ -2131,14 +2117,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
             refresh_preview();
             open_selected();
         }
-        else if (HIWORD(wParam) == BN_CLICKED) {
-            if (const auto* choice = color_choice(LOWORD(wParam))) choose_color(choice->color);
-        }
         return 0;
     case WM_ENTERSIZEMOVE:
         g_main_moving=true;return 0;
     case WM_EXITSIZEMOVE:
         g_main_moving=false;card_resume_updates();return 0;
+    case kWebRequest:
+        card_web_drain();
+        return 0;
     case WM_TIMER:
         if(g_storage_locked)return 0;
         // The modal move loop dispatches timers on this UI thread. Keep disk/import work out of it.
@@ -2174,6 +2160,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         KillTimer(hwnd,kTrashTimer);g_trash_task.reset();
         KillTimer(hwnd,kSyncTimer);
+        card_web_stop();
         g_sync_client.Stop();
         KillTimer(hwnd, kClipTimer);
         if (g_clip_job) { g_clip_job->cancelled.store(true); if (g_clip_job->worker.joinable()) g_clip_job->worker.join(); g_clip_job.reset(); }
@@ -2186,6 +2173,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
         if (g_preview_brush) DeleteObject(g_preview_brush);
         if (g_detail_title_font) DeleteObject(g_detail_title_font);
         if (g_heading_font) DeleteObject(g_heading_font);
+        if (g_chip_font) DeleteObject(g_chip_font);
+        if (g_icon_font) DeleteObject(g_icon_font);
         if (g_tile_title_font) DeleteObject(g_tile_title_font);
         if (g_tile_excerpt_font) DeleteObject(g_tile_excerpt_font);
         if (g_button_font) DeleteObject(g_button_font);
@@ -2201,7 +2190,27 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
 {
     // Claim this storage root before defaults, migration, native reads or worker startup.
-    CardOwner owner;const int acquired=owner.acquire();if(acquired<=0)return acquired==0?0:1;
+    {
+        // --agent starts resident; --exit asks a running TCard to end and starts nothing. --lang xx (or --lang=xx), as the host passes it to its mini-apps, selects the language of this run.
+        int count = 0;
+        bool leave = false;
+        if (LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count)) {
+            for (int i = 1; i < count; ++i) {
+                std::wstring code;
+                if (lstrcmpiW(arguments[i], L"--agent") == 0) g_agent = true;
+                else if (lstrcmpiW(arguments[i], L"--exit") == 0) leave = true;
+                else if (wcsncmp(arguments[i], L"--lang=", 7) == 0) code = arguments[i] + 7;
+                else if (lstrcmpiW(arguments[i], L"--lang") == 0 && i + 1 < count) code = arguments[++i];
+                // A language code names a catalog file, so only short plain names are taken.
+                if (!code.empty() && code.size() <= 8 && std::all_of(code.begin(), code.end(), [](wchar_t c) { return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'-'; })) {
+                    CharLowerBuffW(code.data(), static_cast<DWORD>(code.size())); g_language_argument = code;
+                }
+            }
+            LocalFree(arguments);
+        }
+        if (leave) { CardOwner running; return running.acquire(2) < 0 ? 1 : 0; }
+    }
+    CardOwner owner;const int acquired=owner.acquire(g_agent?1:0);if(acquired<=0)return acquired==0?0:1;
     const HRESULT ole = OleInitialize(nullptr);
     struct OleScope { bool active; ~OleScope() { if (active) OleUninitialize(); } } oleScope{SUCCEEDED(ole)};
     tcard_initialize_defaults();
@@ -2246,8 +2255,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     if(!SetPropW(hwnd,owner.name.c_str(),reinterpret_cast<HANDLE>(1))){DestroyWindow(hwnd);release_icons();return 1;}
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_app_icon));
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_app_icon_small));
-    ShowWindow(hwnd, show);
-    UpdateWindow(hwnd);
+    if (!g_agent) { ShowWindow(hwnd, show); UpdateWindow(hwnd); }
     MSG message{};bool running=true;int exitCode=0;
     while(running){
         const auto wake=MsgWaitForMultipleObjectsEx(1,&owner.activation,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
@@ -2260,20 +2268,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             if (message.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) &&
                 !(GetKeyState(VK_MENU) & 0x8000) && !tcard_edit::composing(GetFocus())) {
                 if (message.wParam == 'S') {
-                    if (dialog == hwnd) { if (g_editing) save_edit(); }
-                    else SendMessageW(dialog, WM_COMMAND, 5003, 0);
+                    if (dialog != hwnd) SendMessageW(dialog, WM_COMMAND, 5003, 0);
                     continue;
                 }
-                if (dialog == hwnd && !g_editing && message.wParam == 'N') {
+                if (dialog == hwnd && message.wParam == 'N') {
                     SendMessageW(hwnd, WM_COMMAND, kNew, 0);
                     continue;
                 }
-                if (dialog == hwnd && !g_editing && message.wParam == 'F') {
+                // In a note window Ctrl+F finds in that note; a term typed in the list search is taken over.
+                if (dialog != hwnd && message.wParam == 'F' && std::any_of(g_card_windows.begin(), g_card_windows.end(), [&](const auto& entry) { return entry->handle && g_get_card_window && g_get_card_window(entry->handle) == dialog; })) {
+                    SendMessageW(dialog, WM_COMMAND, 5090, 0); // kFindOpen of the note window
+                    if (const HWND field = GetDlgItem(tcard_find::bar(dialog), tcard_find::kField); field && !GetWindowTextLengthW(field)) {
+                        const auto query = window_text(g_search);
+                        if (!query.empty()) { SetWindowTextW(field, query.c_str()); SendMessageW(field, EM_SETSEL, 0, -1); }
+                    }
+                    continue;
+                }
+                if (dialog == hwnd && message.wParam == 'F') {
+                    // In the note text (or in the find bar itself) Ctrl+F finds in the note; elsewhere it goes to the list search as before.
+                    if (const HWND focus = GetFocus(); focus == g_preview || (tcard_find::active(hwnd) && GetParent(focus) == tcard_find::bar(hwnd))) { card_open_find(); continue; }
                     SetFocus(g_search);
                     SendMessageW(g_search, EM_SETSEL, 0, -1);
                     continue;
                 }
             }
+            if (message.message == WM_KEYDOWN && message.wParam == VK_F3 && dialog && tcard_find::active(dialog)) { tcard_find::bar_step(tcard_find::bar(dialog), (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1); continue; }
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && dialog == hwnd && tcard_find::active(hwnd) && GetFocus() == g_preview) { tcard_find::close(hwnd); continue; }
             if (!dialog || !IsDialogMessageW(dialog, &message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);

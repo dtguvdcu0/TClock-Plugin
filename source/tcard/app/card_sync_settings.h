@@ -26,9 +26,18 @@ std::wstring card_sync_short()
     return text;
 }
 
+// The status line of the sync settings: the state, and a remark while a connected device cannot take tags.
+std::wstring card_sync_line()
+{
+    auto text=card_sync_short();
+    if(g_sync_client.TagsPlain()){text+=L" \u2014 ";text+=tcard_text(L"sync.tags_plain",L"a connected device has no tag support");}
+    return text;
+}
+
 #include "card_source_dialog.h"
 
 void card_fit_scroll(HWND edit);
+void card_web_apply();
 // Completion-driven allow rules stay in the dialog draft until Save.
 void card_sync_allow(HWND hwnd)
 {
@@ -133,6 +142,8 @@ bool card_sync_save(HWND hwnd)
         MessageBoxW(hwnd,tcard_text(L"settings.save_failed",L"Could not save settings."),L"TCard",MB_OK|MB_ICONERROR);return false;
     }
     if(changed||(settings.enabled&&!g_sync_client.Running()))card_sync_start(hwnd,settings);
+    // Browser access shares these address lists; restart its worker so a change applies at once.
+    if(previous.whitelist!=settings.whitelist||previous.blacklist!=settings.blacklist||!previous.hasPolicy)card_web_apply();
     return true;
 
 }
@@ -147,10 +158,10 @@ INT_PTR CALLBACK card_join_proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
                 hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
             SendMessageW(child,WM_SETFONT,font,TRUE);
         };
-        control(L"STATIC",tcard_text(L"sync.join_choice",L"Merge adds this device's saved notes/history. Replacement uses a verified source and keeps encrypted recovery of the old data."),0,1810,8,8,344,24);
-        control(L"BUTTON",tcard_text(L"sync.join_merge",L"Merge and join"),WS_TABSTOP|BS_PUSHBUTTON,1811,8,40,104,16);
-        control(L"BUTTON",tcard_text(L"sync.join_replace",L"Replace from source"),WS_TABSTOP|BS_PUSHBUTTON,1812,128,40,104,16);
-        control(L"BUTTON",tcard_text(L"button.cancel",L"Cancel"),WS_TABSTOP|BS_DEFPUSHBUTTON,IDCANCEL,248,40,104,16);
+        control(L"STATIC",tcard_text(L"sync.join_choice",L"Merge adds this device's saved notes/history. Replacement uses a verified source and keeps encrypted recovery of the old data."),0,1810,8,8,344,34);
+        control(L"BUTTON",tcard_text(L"sync.join_merge",L"Merge and join"),WS_TABSTOP|BS_PUSHBUTTON,1811,8,48,104,16);
+        control(L"BUTTON",tcard_text(L"sync.join_replace",L"Replace from source"),WS_TABSTOP|BS_PUSHBUTTON,1812,128,48,104,16);
+        control(L"BUTTON",tcard_text(L"button.cancel",L"Cancel"),WS_TABSTOP|BS_DEFPUSHBUTTON,IDCANCEL,248,48,104,16);
         tcard_ui::prepare_settings(hwnd);SetFocus(GetDlgItem(hwnd,IDCANCEL));return FALSE;
     }
     if(message==WM_COMMAND){const int id=LOWORD(wp);
@@ -162,7 +173,7 @@ INT_PTR CALLBACK card_join_proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
 }
 int card_choose_join(HWND owner)
 {
-    DLGTEMPLATE dialog{};dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT;dialog.cx=360;dialog.cy=64;
+    DLGTEMPLATE dialog{};dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT;dialog.cx=360;dialog.cy=72;
     std::vector<WORD> data(sizeof(dialog)/sizeof(WORD));memcpy(data.data(),&dialog,sizeof(dialog));data.insert(data.end(),{0,0,0,9});
     const wchar_t face[]=L"Segoe UI";data.insert(data.end(),face,face+ARRAYSIZE(face));
     return static_cast<int>(DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(data.data()),owner,card_join_proc,0));
@@ -230,12 +241,60 @@ void card_show_keys(HWND owner)
     DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(data.data()),owner,card_key_proc,reinterpret_cast<LPARAM>(&display));
     SecureZeroMemory(display.data(),display.size()*sizeof(wchar_t));
 }
+// The saved key controls cannot be opened by this Windows account while the encrypted notes are intact.
+INT_PTR CALLBACK card_recover_proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
+{
+    if(const INT_PTR painted=tcard_ui::paint_settings(hwnd,message,wp,lp))return painted;
+    if(message==WM_INITDIALOG){
+        SetWindowTextW(hwnd,tcard_text(L"storage.recover_title",L"Unlock encrypted notes"));const auto font=SendMessageW(hwnd,WM_GETFONT,0,0);
+        auto control=[&](const wchar_t* cls,const wchar_t* value,DWORD style,int id,int x,int y,int width,int height){
+            RECT rect{x,y,x+width,y+height};MapDialogRect(hwnd,&rect);HWND child=CreateWindowExW(wcscmp(cls,L"EDIT")==0?WS_EX_CLIENTEDGE:0,cls,value,WS_CHILD|WS_VISIBLE|style,
+                rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+            SendMessageW(child,WM_SETFONT,font,TRUE);
+        };
+        control(L"STATIC",tcard_text(L"storage.recover_scope",L"This Windows account can no longer open the saved encryption key, for example after reinstalling Windows or moving the folder. The notes are intact. Enter the 21 recovery words to unlock them on this PC."),0,1820,8,8,344,36);
+        control(L"STATIC",tcard_text(L"storage.recover_input",L"Recovery words (21 words)"),0,1821,8,48,344,12);
+        control(L"EDIT",L"",WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL|WS_VSCROLL,1822,8,64,344,48);SendDlgItemMessageW(hwnd,1822,EM_SETLIMITTEXT,1024,0);
+        control(L"BUTTON",tcard_text(L"storage.recover_unlock",L"Unlock"),WS_TABSTOP|BS_DEFPUSHBUTTON,IDOK,144,120,100,16);
+        control(L"BUTTON",tcard_text(L"button.cancel",L"Cancel"),WS_TABSTOP|BS_PUSHBUTTON,IDCANCEL,252,120,100,16);
+        tcard_ui::prepare_settings(hwnd);SetFocus(GetDlgItem(hwnd,1822));return FALSE;
+    }
+    if(message==WM_COMMAND){
+        const int id=LOWORD(wp);if(id==IDCANCEL){EndDialog(hwnd,IDCANCEL);return TRUE;}
+        if(id==IDOK){
+            auto words=window_text(GetDlgItem(hwnd,1822));bool okay=false;std::wstring failure=L"sync.key_failed";
+            const HCURSOR previous=SetCursor(LoadCursorW(nullptr,IDC_WAIT));
+            try{okay=g_sync_client.Rebind(words);failure=g_sync_client.status;}catch(...){failure=L"sync.key_failed";}
+            SetCursor(previous);SecureZeroMemory(words.data(),words.size()*sizeof(wchar_t));
+            if(okay){SetDlgItemTextW(hwnd,1822,L"");EndDialog(hwnd,IDOK);}
+            else MessageBoxW(hwnd,tcard_text(failure.c_str(),L"Cannot unlock. Existing data is preserved."),L"TCard",MB_OK|MB_ICONERROR);
+            return TRUE;
+        }
+    }
+    if(message==WM_DESTROY){SetDlgItemTextW(hwnd,1822,L"");return TRUE;}
+    return FALSE;
+}
+bool card_recover_store(HWND owner)
+{
+    if(!g_sync_client.Available()){
+        MessageBoxW(owner,tcard_text(L"storage.recover_worker",L"The saved encryption key cannot be opened by this Windows account. Place TCardSync.exe beside TCard.exe and restart to unlock the notes with the 21 recovery words. Existing data is preserved."),L"TCard",MB_OK|MB_ICONWARNING);
+        return false;
+    }
+    DLGTEMPLATE dialog{};dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT|DS_CENTER;dialog.cx=360;dialog.cy=144;
+    std::vector<WORD> data(sizeof(dialog)/sizeof(WORD));memcpy(data.data(),&dialog,sizeof(dialog));data.insert(data.end(),{0,0,0,9});
+    const wchar_t face[]=L"Segoe UI";data.insert(data.end(),face,face+ARRAYSIZE(face));
+    return DialogBoxIndirectParamW(GetModuleHandleW(nullptr),reinterpret_cast<const DLGTEMPLATE*>(data.data()),owner,card_recover_proc,0)==IDOK;
+}
 std::wstring card_sync_result(const winrt::Windows::Data::Json::JsonObject& result)
 {
     std::wstring text=tcard_text(result.GetNamedBoolean(L"Listening",false)?L"sync.check_listening":L"sync.check_client",L"LAN sync check");
     const auto peers=result.GetNamedArray(L"Peers");
     if(!peers.Size())text+=L"\r\n"+std::wstring(tcard_text(L"sync.check_no_targets",L"No outgoing targets; data exchange has not been checked."));
+    bool reached=false;for(const auto& value:peers)if(value.GetObject().GetNamedBoolean(L"Exchanged",false))reached=true;
     for(const auto& value:peers){const auto peer=value.GetObject();text+=L"\r\n\r\n"+std::wstring(peer.GetNamedString(L"Peer").c_str())+L"\r\n";
+        // An absent host is not a fault while another device is exchanging; keep the troubleshooting text for real isolation.
+        if(reached&&!peer.GetNamedBoolean(L"Connected",false)&&!peer.GetNamedBoolean(L"Exchanged",false)){
+            text+=tcard_text(L"sync.check_absent",L"No response (off or away). Synchronization is working with another device, so no action is needed.");continue;}
         const wchar_t* key=peer.GetNamedBoolean(L"Exchanged",false)?(peer.GetNamedBoolean(L"Converged",false)?L"sync.check_ok":L"sync.pending"):peer.GetNamedBoolean(L"Authenticated",false)?L"sync.check_exchange_failed":
             peer.GetNamedBoolean(L"Connected",false)?L"sync.check_auth_failed":L"sync.check_connect_failed";
         text+=tcard_text(key,L"Check failed.");const auto pending=peer.GetNamedNumber(L"Pending",0);
@@ -331,7 +390,7 @@ LRESULT CALLBACK card_handle_cue(HWND hwnd,UINT message,WPARAM wp,LPARAM lp,UINT
 
 void card_refresh_status(HWND hwnd)
 {
-    const auto text=card_sync_short();if(window_text(GetDlgItem(hwnd,1712))==text)return;
+    const auto text=card_sync_line();if(window_text(GetDlgItem(hwnd,1712))==text)return;
     SetDlgItemTextW(hwnd,1712,text.c_str());
 }
 INT_PTR CALLBACK card_sync_proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
@@ -362,7 +421,7 @@ INT_PTR CALLBACK card_sync_proc(HWND hwnd,UINT message,WPARAM wp,LPARAM lp)
         // Enable switch and live status share the first row; explanatory captions are intentionally omitted.
         control(L"BUTTON",tcard_text(L"sync.enable",L"Enable synchronization"),WS_TABSTOP|BS_AUTOCHECKBOX,1701,8,8,96,14);
         CheckDlgButton(hwnd,1701,settings.enabled?BST_CHECKED:BST_UNCHECKED);
-        control(L"STATIC",card_sync_short().c_str(),SS_RIGHT|SS_CENTERIMAGE|SS_ENDELLIPSIS|SS_NOPREFIX,1712,108,8,204,14);
+        control(L"STATIC",card_sync_line().c_str(),SS_RIGHT|SS_CENTERIMAGE|SS_ENDELLIPSIS|SS_NOPREFIX,1712,108,8,204,14);
         control(L"STATIC",tcard_text(L"sync.listen_port",L"Listening port"),SS_CENTERIMAGE,1702,8,28,76,14);
         control(L"EDIT",std::to_wstring(settings.listenPort).c_str(),WS_TABSTOP|ES_NUMBER|ES_AUTOHSCROLL,1703,88,28,44,14);
         control(L"STATIC",tcard_text(L"sync.peers",L"Priority destinations"),SS_CENTERIMAGE,1714,8,46,76,14);

@@ -21,6 +21,7 @@
 #include "../core/card_sync_words.h"
 #include "../core/card_peer_discovery.h"
 #include "../core/card_connection_log.h"
+#include "../core/card_tag_wire.h"
 #include "compat/card_sync_seed.h"
 #include "compat/card_sync_capture.h"
 
@@ -106,6 +107,8 @@ int sync_worker(const std::wstring& profile,const Credentials& keys,unsigned sho
     if(!owner.value||GetLastError()==ERROR_ALREADY_EXISTS)throw std::runtime_error("Profile already has a worker");
     struct Release{HANDLE value;~Release(){ReleaseMutex(value);}} release{owner.value};
     const auto mailbox=tcard_bridge::Mailbox(profile);if(!tcard_bridge::Protect(mailbox))throw std::runtime_error("Private UI mailbox unavailable");
+    // Tags are exchanged only through the table the owner publishes in this mailbox.
+    static tcard_tagwire::Channel tagChannel;tagChannel.mailbox=mailbox;tcard_tagwire::channel=&tagChannel;
     Handle stop(CreateEventW(nullptr,TRUE,FALSE,(L"Local\\TCardSync.UiStop."+std::to_wstring(GetCurrentProcessId())).c_str()));
     Handle normalStop(CreateEventW(nullptr,FALSE,FALSE,sync_event(profile,L"Stop").c_str()));
     if(!stop.value||!normalStop.value)throw std::runtime_error("Cannot create UI stop events");
@@ -120,13 +123,13 @@ int sync_worker(const std::wstring& profile,const Credentials& keys,unsigned sho
     if(server)listener=lan?ListenLan(sync_storage(profile),keys,listenPort,policy,error,discovery,application,events,connections,source):ListenLoopback(sync_storage(profile),keys,listenPort,error,application,events,connections,source);
     HANDLE waits[]={stop.value,normalStop.value,parent.value};std::wstring accepted,observed,published;
     std::wstring reported;size_t reportedPending=0,ownerPending=0,reportedOwnerPending=0;
-    bool ownerApplied=false,reportedOwnerApplied=false;ULONGLONG reportedAt=0; tcard_bridge::Stamp reportedStamp;
+    bool ownerApplied=false,reportedOwnerApplied=false;ULONGLONG reportedAt=0; tcard_bridge::Stamp reportedStamp;size_t reportedPlain=0;
     // Mailbox stamps include volume, file ID, size and creation/write times, so replacement or loss is seen on every poll.
     // Re-reading or rewriting an unchanged multi-megabyte packet is only a bounded integrity audit.
     constexpr ULONGLONG mailboxAuditMs=10*60*1000;
     auto report=[&](const wchar_t* phase,size_t pending){
-        const auto now=GetTickCount64();tcard_bridge::Stamp stamp;
-        if(reported==phase&&reportedPending==pending&&reportedOwnerPending==ownerPending&&reportedOwnerApplied==ownerApplied&&
+        const auto now=GetTickCount64();tcard_bridge::Stamp stamp;const size_t plain=tcard_tagwire::channel?tcard_tagwire::channel->Plain():0;
+        if(reported==phase&&reportedPending==pending&&reportedPlain==plain&&reportedOwnerPending==ownerPending&&reportedOwnerApplied==ownerApplied&&
             reportedAt&&now-reportedAt<mailboxAuditMs&&tcard_bridge::Fingerprint(mailbox,L"status.json",stamp)&&stamp==reportedStamp)return true;
         JsonObject status;status.Insert(L"Pid",JsonValue::CreateNumberValue(GetCurrentProcessId()));
         status.Insert(L"Port",JsonValue::CreateNumberValue(listener?listener->Port():0));status.Insert(L"Status",JsonValue::CreateStringValue(phase));
@@ -142,9 +145,11 @@ int sync_worker(const std::wstring& profile,const Credentials& keys,unsigned sho
         status.Insert(L"DependencyWorker",JsonValue::CreateStringValue(workerOwner));status.Insert(L"DependencyOwner",JsonValue::CreateStringValue(applicationOwner));
         status.Insert(L"OwnerApplied",JsonValue::CreateBooleanValue(ownerApplied));
         status.Insert(L"OwnerPending",JsonValue::CreateNumberValue(static_cast<double>(ownerPending)));
+        // Devices seen in this run whose build has no tag exchange; only a count, for the owner's status line.
+        status.Insert(L"TagsPlain",JsonValue::CreateNumberValue(static_cast<double>(plain)));
         // A transient external reader can deny rename; retain the worker and retry on the next poll.
         if(!tcard_bridge::Publish(mailbox,L"status.json",status.Stringify().c_str()))return false;
-        reported=phase;reportedPending=pending;reportedOwnerPending=ownerPending;reportedOwnerApplied=ownerApplied;reportedAt=now;tcard_bridge::Fingerprint(mailbox,L"status.json",reportedStamp);return true;
+        reported=phase;reportedPending=pending;reportedPlain=plain;reportedOwnerPending=ownerPending;reportedOwnerApplied=ownerApplied;reportedAt=now;tcard_bridge::Fingerprint(mailbox,L"status.json",reportedStamp);return true;
     };
     if(server&&!listener){
         for(;;){
@@ -191,9 +196,12 @@ int sync_worker(const std::wstring& profile,const Credentials& keys,unsigned sho
                     for(const auto& peer:discovery->Candidates(known))add(peer,false);candidatesAt=GetTickCount64()+1000;
                 }
                 if(!token.empty()&&token!=active){active=token;ticket=connections->Request();checkAt=GetTickCount64();}
-                bool failed=false,checkedAll=true;size_t pending=0;
+                // A preferred host that is switched off is expected. Report failure only while no peer link is live;
+                // the unreachable host keeps its own bounded retry and its line in the explicit check result.
+                bool failed=false,reached=false,checkedAll=true;size_t pending=0;
                 for(const auto& row:links){const auto state=connections->Read(row.second.peer);
                     if(row.second.manual&&!state.session.error.empty()&&!state.live)failed=true;
+                    if(state.live)reached=true;
                     pending+=state.session.received.pending+state.session.peerPending;
                     if(state.checked<ticket)checkedAll=false;
                 }
@@ -232,7 +240,7 @@ int sync_worker(const std::wstring& profile,const Credentials& keys,unsigned sho
                     if(tcard_bridge::Publish(mailbox,L"check-result.json",result.Stringify().c_str())){std::lock_guard lock(checkMutex);finished=token;}
                 }
                 try{events->Flush();discovery->Flush();}catch(...){/* Optional metadata retries without changing committed content. */}
-                peerFailed=failed;peerPending=pending;
+                peerFailed=failed&&!reached;peerPending=pending;
                 for(unsigned i=0;i<5&&!cancel.stop_requested();++i)std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             for(auto& row:links)row.second.connector->Stop();
@@ -321,6 +329,10 @@ int sync_worker(const std::wstring& profile,const Credentials& keys,unsigned sho
             }
         }
         // Authenticated reads of a check request repeat only after replacement or a new observed outgoing hash.
+        // A persistent connection exchanges only when told that something changed. The owner's tag table is not
+        // part of the replica journal that is watched for that, so its replacement has to be announced here.
+        {static tcard_bridge::Stamp tagSeen{};static bool tagKnown=false;tcard_bridge::Stamp tagStamp;
+            if(tcard_bridge::Fingerprint(mailbox,tcard_tagwire::outName,tagStamp)){if(!tagKnown||!(tagStamp==tagSeen)){tagKnown=true;tagSeen=tagStamp;connections->Changed();}}else tagKnown=false;}
         std::wstring check;tcard_bridge::Stamp checkStamp;
         if(!tcard_bridge::Fingerprint(mailbox,L"check-request.json",checkStamp))checkKnown=false;
         else if((!checkKnown||!(checkStamp==checkSeen)||checkObserved!=observed)&&tcard_bridge::Read(mailbox,L"check-request.json",check)){

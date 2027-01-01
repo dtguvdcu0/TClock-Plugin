@@ -7,6 +7,7 @@
 #include <wolfssl/wolfcrypt/ecc.h>
 #include <wolfssl/wolfcrypt/aes.h>
 #include <wolfssl/wolfcrypt/sha256.h>
+#include <wolfssl/wolfcrypt/pwdbased.h>
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -90,6 +91,16 @@ bool crypto_digest(const Bytes& transcript,Secret& digest)
 Keys::~Keys()
 {
     SecureZeroMemory(privateKey.data(),privateKey.size());SecureZeroMemory(dataKey.data(),dataKey.size());SecureZeroMemory(channelKey.data(),channelKey.size());
+}
+bool Stretch(const uint8_t* password,std::size_t size,const uint8_t* salt,uint32_t iterations,uint8_t* out)
+{
+    if(!password||!size||size>1024||!salt||!out||iterations<100000||iterations>5000000)return false;
+    crypto_initialize();
+    return wc_PBKDF2(out,password,static_cast<int>(size),salt,16,static_cast<int>(iterations),32,WC_SHA256)==0;
+}
+bool Fill(uint8_t* out,std::size_t size)
+{
+    return out&&size&&size<=65536&&BCryptGenRandom(nullptr,out,static_cast<ULONG>(size),BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0;
 }
 bool Derive(const Seed& seed,Keys& keys)
 {

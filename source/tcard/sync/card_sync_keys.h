@@ -21,6 +21,23 @@ int sync_keys(const std::wstring& profile,const std::wstring& token,const std::w
         }else if(action==L"replacement"){
             if(!words.empty())throw std::runtime_error("Replacement credentials must come from its protected acquisition intent");
             material=sync_stage_replacement(profile,sync_string(request,L"Native"),sync_string(request,L"Job"));
+        }else if(action==L"recover"){
+            // The Windows account binding of an intact encrypted store was lost (reinstall, moved folder).
+            // Both roots must authenticate completely with the supplied words before any control is rewritten.
+            tcard_crypto::Seed seed{};tcard_crypto::Keys derived;
+            struct SeedScope{tcard_crypto::Seed& value;~SeedScope(){SecureZeroMemory(value.data(),value.size());}} seedScope{seed};
+            if(!tcard_words::Decode(words,keys.value)){failure=L"sync.key_invalid";throw std::runtime_error("Invalid recovery words");}
+            auto canonical=tcard_words::Encode(keys.value);Wipe canonicalScope{canonical};
+            if(!tcard_compat::DecodeSeed(canonical,seed)||!tcard_crypto::Derive(seed,derived)){failure=L"sync.key_invalid";throw std::runtime_error("Recovery requires a 21-word key");}
+            const auto native=sync_string(request,L"Native");std::string storageError;
+            if(native.empty()||!tcard_storage::Rebind(profile,derived,false,storageError)||!tcard_storage::Rebind(native,derived,false,storageError)){
+                failure=L"sync.recover_mismatch";throw std::runtime_error("Recovery words do not open this store");
+            }
+            if(!tcard_storage::Rebind(profile,derived,true,storageError)||!tcard_storage::Rebind(native,derived,true,storageError))throw std::runtime_error("Cannot restore storage key controls");
+            sync_profile(profile,false);const auto storage=sync_storage(profile);Keys current;std::wstring error;
+            if(!ReadCredentials(storage,current.value,error)&&(!PersistCredentials(storage,keys.value,error)||!ReadCredentials(storage,current.value,error)))
+                throw std::runtime_error("Cannot restore protected credentials");
+            if(current.value.transportKey!=keys.value.transportKey||current.value.space!=keys.value.space)throw std::runtime_error("Recovered credentials differ");
         }else{
         if(tcard_activation::Pending(profile)){failure=L"sync.rotation_pending";throw std::runtime_error("Activation requires the native owner");}
         if((action==L"import"||action==L"match"||action==L"merge")&&!tcard_words::Decode(words,keys.value)){failure=L"sync.key_invalid";throw std::runtime_error("Invalid recovery words");}
@@ -86,7 +103,7 @@ int sync_keys(const std::wstring& profile,const std::wstring& token,const std::w
     }catch(...){okay=false;}
     JsonObject response;response.Insert(L"Pid",JsonValue::CreateNumberValue(GetCurrentProcessId()));response.Insert(L"Ok",JsonValue::CreateBooleanValue(okay));
     response.Insert(L"Error",JsonValue::CreateStringValue(okay?L"":failure));
-    if(okay){auto display=(action==L"storage"||action==L"match"||action==L"cache-clear"||action==L"log-clear"||action==L"replacement")?material:tcard_words::Encode(keys.value);Wipe displayScope{display};response.Insert(L"Words",JsonValue::CreateStringValue(display));response.Insert(L"Space",JsonValue::CreateStringValue(keys.value.space));}
+    if(okay){auto display=(action==L"storage"||action==L"match"||action==L"cache-clear"||action==L"log-clear"||action==L"replacement"||action==L"recover")?material:tcard_words::Encode(keys.value);Wipe displayScope{display};response.Insert(L"Words",JsonValue::CreateStringValue(display));response.Insert(L"Space",JsonValue::CreateStringValue(keys.value.space));}
     auto result=std::wstring(response.Stringify().c_str());Wipe resultScope{result};
     if(!tcard_bridge::Seal(result,sealed)||!tcard_bridge::Publish(control,token+L".response",sealed))throw std::runtime_error("Key response unavailable");return 0;
 }

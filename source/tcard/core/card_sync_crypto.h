@@ -26,6 +26,9 @@ struct Context {
 inline constexpr std::size_t envelopeOverhead=150;
 inline constexpr std::size_t maxObject=16*1024*1024-envelopeOverhead;
 bool Derive(const Seed& seed,Keys& keys);
+// PBKDF2-HMAC-SHA256 for a typed password (UTF-8 bytes) and a 16-byte salt; fills 32 bytes.
+bool Stretch(const uint8_t* password,std::size_t size,const uint8_t* salt,uint32_t iterations,uint8_t* out);
+bool Fill(uint8_t* out,std::size_t size);
 // Caller must supply a fresh, role/session/peer-bound transcript; no replay ledger here.
 bool Sign(const Keys& keys,const Bytes& transcript,Bytes& signature);
 bool Verify(const Public& identity,const Bytes& transcript,const Bytes& signature);

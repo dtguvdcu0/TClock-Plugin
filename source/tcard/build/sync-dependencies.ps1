@@ -210,14 +210,14 @@ Assert-LocalPath (Join-Path $dependencyRoot 'wolfssl.props')
 $cmake = Get-Command cmake -ErrorAction Stop
 # Configure is local and cheap; CMake tracks its inputs and incrementally rebuilds developer edits.
 # Never replace/reset a source checkout or delete an incompatible existing build cache.
-& $cmake.Source -S $sourceRoot -B $binaryRoot -A x64 '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' '-DBUILD_SHARED_LIBS=no' '-DWOLFSSL_TLS13=yes' '-DWOLFSSL_PSK=yes' '-DWOLFSSL_EARLYDATA=no' '-DWOLFSSL_KEYING_MATERIAL=yes' '-DKEEP_PEER_CERT=1' '-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /DKEEP_PEER_CERT' '-DWOLFSSL_EXAMPLES=no' '-DWOLFSSL_CRYPT_TESTS=no' '-DWOLFSSL_CRYPT_TESTS_LIBS=no' '-DWOLFSSL_ASM=no'
+& $cmake.Source -S $sourceRoot -B $binaryRoot -A x64 '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded' '-DBUILD_SHARED_LIBS=no' '-DWOLFSSL_TLS13=yes' '-DWOLFSSL_PSK=yes' '-DWOLFSSL_EARLYDATA=no' '-DWOLFSSL_KEYING_MATERIAL=yes' '-DWOLFSSL_CERTGEN=yes' '-DWOLFSSL_KEYGEN=yes' '-DKEEP_PEER_CERT=1' '-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /DKEEP_PEER_CERT' '-DWOLFSSL_EXAMPLES=no' '-DWOLFSSL_CRYPT_TESTS=no' '-DWOLFSSL_CRYPT_TESTS_LIBS=no' '-DWOLFSSL_ASM=no'
 if ($LASTEXITCODE -ne 0) { throw "wolfSSL configuration failed; source and cache are preserved: $binaryRoot" }
 & $cmake.Source --build $binaryRoot --config Release --parallel 6
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $library -PathType Leaf) -or
     -not (Test-Path -LiteralPath (Join-Path $binaryRoot 'wolfssl\options.h') -PathType Leaf)) {
     throw 'wolfSSL static build failed.'
 }
-$config = @{ sourceRoot = $sourceRoot; configuration = 'tls13-exporter-static-mt-peer-cert-v3'; revision = (Get-Revision $sourceRoot) }
+$config = @{ sourceRoot = $sourceRoot; configuration = 'tls13-exporter-static-mt-peer-cert-certgen-v4'; revision = (Get-Revision $sourceRoot) }
 [IO.File]::WriteAllText((Join-Path $binaryRoot 'tcard-config.json'), ($config | ConvertTo-Json), $utf8)
 $sourceValue = [Security.SecurityElement]::Escape($sourceRoot)
 $buildValue = [Security.SecurityElement]::Escape($binaryRoot)

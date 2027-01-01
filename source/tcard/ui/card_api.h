@@ -100,6 +100,8 @@ TCARD_WUI_API void WINAPI TCardWuiSetCardSaveCallback(TCARD_WUI_HOST host, TCARD
 TCARD_WUI_API BOOL WINAPI TCardWuiExecuteCommand(TCARD_WUI_HOST host, UINT command);
 TCARD_WUI_API BOOL WINAPI TCardWuiIsTopmost(TCARD_WUI_HOST host);
 TCARD_WUI_API BOOL WINAPI TCardWuiIsCardEditing(TCARD_WUI_HOST host);
+// Optional (owners look it up by name): one line of text shown small at the lower edge of the read view; empty hides it.
+TCARD_WUI_API BOOL WINAPI TCardWuiSetCardTags(TCARD_WUI_HOST host, const WCHAR* text);
 
 TCARD_WUI_API BOOL WINAPI TCardWuiCreateHost(HWND owner);
 TCARD_WUI_API void WINAPI TCardWuiDestroyHost(void);
