@@ -3,7 +3,7 @@
 // Edit only the requested plugin's four-part version; do not bump other plugins.
 #define TCAL_VERSION (1,0,0,0)
 #define TCAP_VERSION (1,0,0,0)
-#define TCARD_VERSION (1,0,0,0)
+#define TCARD_VERSION (1,1,0,0)
 #define TCYC_VERSION (1,0,0,0)
 #define SAMPLE_FORMATTER_VERSION (1,0,0,0)
 #define SAMPLE_CHIME_VERSION (1,0,0,0)
