@@ -9,16 +9,14 @@ TClock本体から外した機能や、タスクバー時計の枠を超える�
 
 使いたいプラグインの ZIP を展開し、中身を TClock の `plugins` フォルダーにコピーしてください。（フォルダーがなければ作成してください。）TClock の「プロパティ」→「プラグイン」から設定できます。
 
-| プラグイン | ダウンロード |
-|---|---|
-| TCard（付箋・メモ） | [TCard.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/TCard.zip) |
-| TCycle（タスク自動実行） | [TCycle.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/TCycle.zip) |
-| TCapture（画面キャプチャ） | [TCapture.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/TCapture.zip) |
-| TCalendar（カレンダー） | 改装中 |
-| UtilityPack（ユーティリティパック） | [UtilityPack.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/UtilityPack.zip) |
-| 色設定2 | [ColorSettings2.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/ColorSettings2.zip) |
-
-各プラグインの更新内容は [Releases](https://github.com/dtguvdcu0/TClock-Plugin/releases) で案内する予定です。
+| プラグイン | ダウンロード | 更新 |
+|---|---|---|
+| TCard（付箋・メモ） | [TCard.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/TCard.zip) | v1.1.0.0（2027/1/1） |
+| TCycle（タスク自動実行） | [TCycle.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/TCycle.zip) | 2026/11/22 |
+| TCapture（画面キャプチャ） | [TCapture.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/TCapture.zip) | 2026/11/22 |
+| TCalendar（カレンダー） | 改装中 | — |
+| UtilityPack（ユーティリティパック） | [UtilityPack.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/UtilityPack.zip) | 2026/11/22 |
+| 色設定2 | [ColorSettings2.zip](https://github.com/dtguvdcu0/TClock-Plugin/releases/latest/download/ColorSettings2.zip) | 2026/11/22 |
 
 ## TCard（付箋・メモ）
 
