@@ -17,10 +17,13 @@ namespace {
 
 constexpr wchar_t kMutexName[] = L"Local\\TCycle_Singleton_Mutex";
 constexpr wchar_t kReloadEventName[] = L"Local\\TCycle_Reload_Config_Event";
+// Set by "TCycle.exe --exit": the resident instance saves its state and ends.
+constexpr wchar_t kExitEventName[] = L"Local\\TCycle_Exit_Event";
 
 struct Args {
     bool validateOnly = false;
     bool settingsOnly = false;
+    bool exitOnly = false;
     std::string preferredLanguage;
 };
 
@@ -34,6 +37,8 @@ Args ParseArgs() {
             a.validateOnly = true;
         } else if (lstrcmpiW(argv[i], L"--settings") == 0) {
             a.settingsOnly = true;
+        } else if (lstrcmpiW(argv[i], L"--exit") == 0) {
+            a.exitOnly = true;
         } else if (wcsncmp(argv[i], L"--lang=", 7) == 0) {
             if (lstrcmpiW(argv[i] + 7, L"ja") == 0) a.preferredLanguage = "ja";
             else if (lstrcmpiW(argv[i] + 7, L"en") == 0) a.preferredLanguage = "en";
@@ -110,6 +115,15 @@ bool IsRuntimeLaunchAllowed(LaunchGuardSnapshot& snap, int taskId, const wchar_t
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const Args args = ParseArgs();
 
+    if (args.exitOnly) {
+        // The event exists only while a resident TCycle runs; without one there is nothing to do.
+        if (HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, kExitEventName)) {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+        return 0;
+    }
+
     const std::wstring exeDir = tcyc::GetExeDirectory();
     const std::wstring iniPath = tcyc::JoinPath(exeDir, L"TCycle.ini");
     tcyc::RuntimeConfig cfg{};
@@ -127,6 +141,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 0;
     }
     HANDLE hReloadEvent = CreateEventW(nullptr, FALSE, FALSE, kReloadEventName);
+    HANDLE hExitEvent = args.validateOnly ? nullptr : CreateEventW(nullptr, TRUE, FALSE, kExitEventName);
 
     tcyc::LogInit(cfg.logFile);
     tcyc::LogSetLevel(cfg.logLevel);
@@ -331,7 +346,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
 
         const DWORD waitMs = static_cast<DWORD>(cfg.pollSec <= 0 ? 1000 : cfg.pollSec * 1000);
-        if (hReloadEvent) {
+        if (hExitEvent && hReloadEvent) {
+            const HANDLE waits[2] = { hExitEvent, hReloadEvent };
+            const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, waitMs);
+            if (wr == WAIT_OBJECT_0) {
+                tcyc::UnregisterAllHotkeys();
+                if (cfg.stateEnabled && !tcyc::SaveRuntimeState(cfg.stateFile, state)) {
+                    tcyc::LogWrite(0, L"State save failed at exit: %s", cfg.stateFile.c_str());
+                }
+                tcyc::LogWrite(1, L"Exit event received: TCycle ends");
+                return 0;
+            }
+            if (wr == WAIT_OBJECT_0 + 1) {
+                tcyc::LogWrite(1, L"Reload event received: config reload scheduled immediately");
+                (void)applyReloadedConfig();
+            }
+        } else if (hReloadEvent) {
             DWORD wr = WaitForSingleObject(hReloadEvent, waitMs);
             if (wr == WAIT_OBJECT_0) {
                 tcyc::LogWrite(1, L"Reload event received: config reload scheduled immediately");

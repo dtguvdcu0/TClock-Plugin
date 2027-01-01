@@ -2520,12 +2520,14 @@ enum class LaunchMode {
     Capture,
     Agent,
     Settings,
+    Exit,
 };
 
 static LaunchMode detectLaunchMode(const std::vector<std::string>& args)
 {
     for (size_t i = 1; i < args.size(); ++i) {
         std::string a = toLower(args[i]);
+        if (a == "--exit") return LaunchMode::Exit;
         if (a == "--settings") return LaunchMode::Settings;
         if (a == "--agent") return LaunchMode::Agent;
     }
@@ -2563,6 +2565,12 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
 
     LaunchMode mode = detectLaunchMode(args);
     std::string preferredLanguage = detectPreferredLanguage(args);
+    if (mode == LaunchMode::Exit) {
+        // Ask the resident (or settings) instance to end through its normal close path; start nothing otherwise.
+        if (argvW) LocalFree(argvW);
+        if (HWND existing = FindWindowW(kAgentMainWindowClass, nullptr)) PostMessageW(existing, WM_CLOSE, 0, 0);
+        return 0;
+    }
     if (mode == LaunchMode::Capture) {
         std::vector<char*> argv;
         argv.reserve(args.size());
